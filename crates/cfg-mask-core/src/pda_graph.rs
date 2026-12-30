@@ -7,7 +7,7 @@ use crate::pda_validate::{
 };
 use crate::rule_nfa::{compute_nullable, RuleNfa};
 use crate::CompileLimits;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PdaState {
@@ -84,7 +84,7 @@ pub(crate) fn build_pda_graph(
             let mut cuts = [false; 257];
             cuts[0] = true;
             cuts[256] = true;
-            let mut call_groups: HashMap<usize, Vec<u32>> = HashMap::new();
+            let mut call_groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
             for &u in &cur {
                 for &(lo, hi, _) in &nfa.nodes[u as usize].bytes {
                     cuts[lo as usize] = true;

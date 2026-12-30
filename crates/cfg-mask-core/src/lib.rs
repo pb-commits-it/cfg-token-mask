@@ -20,6 +20,7 @@ mod pda_graph;
 mod pda_step;
 mod pda_validate;
 mod rule_nfa;
+pub mod speculative;
 pub mod trie;
 mod utf8_carry;
 mod utf8_dfa;
@@ -27,6 +28,10 @@ mod utf8_ranges;
 
 pub use errors::{CacheError, CompileError, StepError, Utf8StepError, VocabError};
 pub use pda::{CompiledGrammar, MaskState, OwnedMaskState};
+pub use speculative::{
+    BatchAcceptResult, MaskSnapshot, SpeculativeNode, SpeculativeTree, SpeculativeTreeMask,
+    SpeculativeTreeSummary, DEFAULT_MAX_SPECULATIVE_MASK_BYTES, MAX_SPECULATIVE_NODES,
+};
 pub use trie::VocabIndex;
 
 /// Resource bounds enforced while lowering grammars and deterministic automata.

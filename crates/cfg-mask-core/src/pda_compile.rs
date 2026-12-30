@@ -3,7 +3,8 @@
 use crate::errors::CompileError;
 use crate::pda_graph::{PdaGraph, PdaState};
 use crate::pda_step::{
-    step_config_byte_with_peak, PdaConfig, MAX_ACTIVE_CONFIGS, MAX_STEP_WORK, ROOT_DONE,
+    step_config_byte_with_peak, PdaConfig, PersistentStack, MAX_ACTIVE_CONFIGS, MAX_STEP_WORK,
+    ROOT_DONE,
 };
 use crate::trie::{CacheAlignedTrieNode, VocabIndex};
 use std::collections::{BTreeSet, HashMap};
@@ -46,8 +47,7 @@ pub(crate) fn precompute_bitsets(
         let init = vec![(
             PdaConfig {
                 state: st_idx as u32,
-                stack: Vec::new(),
-                stack_floor: 0,
+                stack: PersistentStack::empty(),
             },
             0u16,
         )];
@@ -188,7 +188,7 @@ fn walk_state_trie(
         .map(|(c, peak)| {
             let top =
                 (c.stack.len() as u16).saturating_add(states[c.state as usize].min_stack_need);
-            top.max(c.stack_floor.saturating_sub(1)).max(*peak)
+            top.max(c.stack.stack_floor().saturating_sub(1)).max(*peak)
         })
         .min()
         .unwrap_or(u16::MAX);

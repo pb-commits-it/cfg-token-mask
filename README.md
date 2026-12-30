@@ -86,7 +86,7 @@ reached_eos = matcher.advance_token(next_token)
 ### Rust (`cfg-mask-core`)
 
 ```rust
-use cfg_mask_core::{CompileLimits, CompiledGrammar, VocabIndex};
+use cfg_mask_core::{CompileLimits, CompiledGrammar, SpeculativeNode, SpeculativeTree, VocabIndex};
 
 let vocab = VocabIndex::synthetic_bpe(128_000)?;
 let grammar = CompiledGrammar::compile_ebnf(
@@ -97,7 +97,19 @@ let grammar = CompiledGrammar::compile_ebnf(
 let mut state = grammar.new_state();
 let mut logits = vec![0.0f32; vocab.vocab_size()];
 state.apply_logit_mask_f32(&mut logits);
+
+// O(1) fingerprinted persistent snapshot/restore and speculative lookahead:
+let checkpoint = state.snapshot();
+let batch = state.accept_batch(&[1 + b'(' as u32, 1 + b'1' as u32])?;
+state.restore(&checkpoint)?; // validates canonical pda_fingerprint in O(1)
+let tree = SpeculativeTree::new(vec![
+    SpeculativeNode { parent: None, token_id: None },
+    SpeculativeNode { parent: Some(0), token_id: Some(1 + b'1' as u32) },
+])?;
+let lookahead = state.mask_speculative_tree(&tree)?; // 16 MiB default cap; or mask_speculative_tree_into
 ```
+
+- **Deterministic compilation & O(1) snapshots:** PDA determinization produces byte-identical state numbering and canonical 32-byte `pda_fingerprint` hashes across runs. `MaskState` / `OwnedMaskState` store persistent `Arc`-linked pushdown stacks (with iterative `Drop` for 2,048-deep chains), making `snapshot()`/`restore(&snap)` O(1) while rejecting cross-grammar or different-`CompileLimits` restores with `StepError::SnapshotGrammarMismatch`. Speculative lookahead supports `accept_batch`, `accept_batch_atomic`, `mask_speculative_tree` (default `16 MiB` bitmask cap, `<= 4,096` nodes), caller-buffered `mask_speculative_tree_into`, and zero-intermediate `apply_speculative_tree_logits_f32`.
 
 ### CLI (`cfg-token-mask`)
 

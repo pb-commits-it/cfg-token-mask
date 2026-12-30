@@ -152,6 +152,8 @@ pub enum StepError {
     AlreadyTerminated,
     StackDepthExceeded { limit: u16 },
     ConfigLimitExceeded { limit: usize },
+    SnapshotGrammarMismatch,
+    InvalidSpeculativeTree(&'static str),
 }
 
 impl fmt::Display for StepError {
@@ -178,6 +180,15 @@ impl fmt::Display for StepError {
                     f,
                     "active pushdown configuration count exceeded limit {limit}"
                 )
+            }
+            Self::SnapshotGrammarMismatch => {
+                write!(
+                    f,
+                    "snapshot PDA fingerprint does not match target compiled grammar"
+                )
+            }
+            Self::InvalidSpeculativeTree(msg) => {
+                write!(f, "invalid speculative lookahead tree: {msg}")
             }
         }
     }

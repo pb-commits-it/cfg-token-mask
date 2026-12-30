@@ -35,6 +35,10 @@ path = "../../tests/proptest_fuzz.rs"
 name = "repo_hygiene"
 path = "../../tests/repo_hygiene.rs"
 
+[[test]]
+name = "speculative_snapshots"
+path = "../../tests/speculative_snapshots.rs"
+
 [[bench]]
 name = "step_latency"
 path = "../../benches/step_latency.rs"

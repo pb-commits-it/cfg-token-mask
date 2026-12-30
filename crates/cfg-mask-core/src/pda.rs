@@ -7,19 +7,64 @@ use crate::ir::GrammarIr;
 use crate::pda_compile::{precompute_bitsets, CompiledStateMeta};
 use crate::pda_graph::{build_pda_graph, PdaState};
 use crate::pda_step::{
-    eager_pop_close, step_configs_bytes, PdaConfig, MAX_ACTIVE_CONFIGS, ROOT_DONE,
+    eager_pop_close, step_configs_bytes, PdaConfig, PersistentStack, MAX_ACTIVE_CONFIGS, ROOT_DONE,
+};
+use crate::speculative::{
+    apply_speculative_tree_logits_f32_raw, mask_speculative_tree_into_raw,
+    mask_speculative_tree_raw, BatchAcceptResult, MaskSnapshot, SpeculativeTree,
+    SpeculativeTreeMask, SpeculativeTreeSummary,
 };
 use crate::trie::VocabIndex;
 use crate::CompileLimits;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 const STACK_BUF_WORDS: usize = 4096; // Zero-alloc scratch up to V = 262,144
+
+/// Canonical SHA-256 fingerprint over compiled PDA tables, limits, and source hashes.
+pub(crate) fn compute_pda_fingerprint(
+    vocab_sha256: &[u8; 32],
+    grammar_sha256: &[u8; 32],
+    vocab_size: usize,
+    eos_token_id: u32,
+    root_entry: u32,
+    limits: CompileLimits,
+    states: &[PdaState],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"CFGM_PDA_FP_V1");
+    h.update(vocab_sha256);
+    h.update(grammar_sha256);
+    h.update((vocab_size as u64).to_le_bytes());
+    h.update(eos_token_id.to_le_bytes());
+    h.update(root_entry.to_le_bytes());
+    h.update(limits.max_dfa_states.to_le_bytes());
+    h.update(limits.max_stack_depth.to_le_bytes());
+    h.update((limits.max_schema_bytes as u64).to_le_bytes());
+    h.update((states.len() as u64).to_le_bytes());
+    for st in states {
+        h.update([u8::from(st.can_pop)]);
+        h.update(st.min_stack_need.to_le_bytes());
+        h.update((st.byte_edges.len() as u32).to_le_bytes());
+        for &(lo, hi, dst) in &st.byte_edges {
+            h.update([lo, hi]);
+            h.update(dst.to_le_bytes());
+        }
+        h.update((st.calls.len() as u32).to_le_bytes());
+        for &(ce, ret) in &st.calls {
+            h.update(ce.to_le_bytes());
+            h.update(ret.to_le_bytes());
+        }
+    }
+    h.finalize().into()
+}
 
 /// Pre-indexed `[u64]` token bitsets and pushdown transition tables for constrained decoding.
 #[derive(Clone, Debug)]
 pub struct CompiledGrammar {
     pub(crate) vocab_sha256: [u8; 32],
     pub(crate) grammar_sha256: [u8; 32],
+    pub(crate) pda_fingerprint: [u8; 32],
     pub(crate) vocab_size: usize,
     pub(crate) eos_token_id: u32,
     pub(crate) bitset_stride_u64: usize,
@@ -30,6 +75,7 @@ pub struct CompiledGrammar {
     pub(crate) bitsets: Vec<u64>,
     pub(crate) token_offsets: Vec<u32>,
     pub(crate) token_data: Vec<u8>,
+    pub(crate) init_configs: Arc<[PdaConfig]>,
 }
 
 impl CompiledGrammar {
@@ -64,8 +110,7 @@ impl CompiledGrammar {
             &graph.states,
             PdaConfig {
                 state: graph.root_entry,
-                stack: Vec::new(),
-                stack_floor: 0,
+                stack: PersistentStack::empty(),
             },
             lim.max_stack_depth as usize,
             &mut init_cfgs,
@@ -89,11 +134,24 @@ impl CompiledGrammar {
         }
         token_offsets.push(token_data.len() as u32);
 
+        let vocab_sha256 = vocab.sha256();
+        let eos_token_id = vocab.eos_token_id();
+        let pda_fingerprint = compute_pda_fingerprint(
+            &vocab_sha256,
+            &grammar_sha256,
+            v,
+            eos_token_id,
+            graph.root_entry,
+            lim,
+            &graph.states,
+        );
+
         Ok(Self {
-            vocab_sha256: vocab.sha256(),
+            vocab_sha256,
             grammar_sha256,
+            pda_fingerprint,
             vocab_size: v,
-            eos_token_id: vocab.eos_token_id(),
+            eos_token_id,
             bitset_stride_u64: stride,
             limits: lim,
             root_entry: graph.root_entry,
@@ -102,6 +160,7 @@ impl CompiledGrammar {
             bitsets,
             token_offsets,
             token_data,
+            init_configs: Arc::from(init_cfgs),
         })
     }
 
@@ -130,26 +189,40 @@ impl CompiledGrammar {
         Ok(g)
     }
 
+    /// Construct a fresh decoder state in O(1) via shared `init_configs`.
+    #[inline]
     pub fn new_state(&self) -> MaskState<'_> {
-        let mut configs = Vec::with_capacity(4);
-        let seed = PdaConfig {
-            state: self.root_entry,
-            stack: Vec::new(),
-            stack_floor: 0,
-        };
-        let mut overflowed = false;
-        eager_pop_close(
-            &self.states,
-            seed,
-            self.limits.max_stack_depth as usize,
-            &mut configs,
-            &mut overflowed,
-        );
         MaskState {
             grammar: self,
-            configs,
+            configs: Arc::clone(&self.init_configs),
             terminated: false,
         }
+    }
+
+    /// Apply a verified `MaskSnapshot`'s logit mask directly without constructing a temporary state.
+    pub fn apply_logit_mask_snapshot_f32(
+        &self,
+        snap: &MaskSnapshot,
+        logits: &mut [f32],
+    ) -> Result<(), StepError> {
+        if snap.pda_fingerprint != self.pda_fingerprint {
+            return Err(StepError::SnapshotGrammarMismatch);
+        }
+        apply_logit_mask_f32_raw(self, &snap.configs, snap.terminated, logits);
+        Ok(())
+    }
+
+    /// Write a verified `MaskSnapshot`'s packed `[u64]` validity bitmask directly.
+    pub fn write_valid_bitmask_snapshot(
+        &self,
+        snap: &MaskSnapshot,
+        out_words: &mut [u64],
+    ) -> Result<(), StepError> {
+        if snap.pda_fingerprint != self.pda_fingerprint {
+            return Err(StepError::SnapshotGrammarMismatch);
+        }
+        write_valid_bitmask_raw(self, &snap.configs, snap.terminated, out_words);
+        Ok(())
     }
 
     #[inline]
@@ -169,6 +242,10 @@ impl CompiledGrammar {
         self.grammar_sha256
     }
     #[inline]
+    pub fn pda_fingerprint(&self) -> [u8; 32] {
+        self.pda_fingerprint
+    }
+    #[inline]
     pub fn num_pda_states(&self) -> usize {
         self.states.len()
     }
@@ -186,36 +263,173 @@ impl CompiledGrammar {
     }
 }
 
+pub(crate) fn step_configs_token(
+    g: &CompiledGrammar,
+    configs: &[PdaConfig],
+    terminated: bool,
+    token_id: u32,
+) -> Result<(Arc<[PdaConfig]>, bool), StepError> {
+    if terminated {
+        return Err(StepError::AlreadyTerminated);
+    }
+    if token_id as usize >= g.vocab_size {
+        return Err(StepError::TokenOutOfRange {
+            token_id,
+            vocab_size: g.vocab_size,
+        });
+    }
+    if token_id == g.eos_token_id {
+        if configs.iter().any(|c| c.state == ROOT_DONE) {
+            return Ok((Arc::from([]), true));
+        }
+        return Err(StepError::DisallowedToken { token_id });
+    }
+    let bytes = g.token_bytes_raw(token_id);
+    if bytes.is_empty() {
+        return Err(StepError::DisallowedToken { token_id });
+    }
+    let mut overflowed = false;
+    let next = step_configs_bytes(
+        &g.states,
+        configs,
+        bytes,
+        g.limits.max_stack_depth as usize,
+        &mut overflowed,
+    );
+    if overflowed {
+        return Err(StepError::ConfigLimitExceeded {
+            limit: MAX_ACTIVE_CONFIGS,
+        });
+    }
+    if next.is_empty() {
+        return Err(StepError::DisallowedToken { token_id });
+    }
+    Ok((Arc::from(next), false))
+}
+
+fn accept_batch_raw(
+    g: &CompiledGrammar,
+    configs: &mut Arc<[PdaConfig]>,
+    terminated: &mut bool,
+    tokens: &[u32],
+) -> Result<BatchAcceptResult, StepError> {
+    if tokens.is_empty() {
+        return Ok(BatchAcceptResult {
+            accepted: 0,
+            reached_eos: *terminated,
+            first_error: None,
+        });
+    }
+    let saved_configs = Arc::clone(configs);
+    let saved_terminated = *terminated;
+    let mut accepted = 0usize;
+
+    for (idx, &tok) in tokens.iter().enumerate() {
+        match step_configs_token(g, configs, *terminated, tok) {
+            Ok((next_cfgs, next_term)) => {
+                *configs = next_cfgs;
+                *terminated = next_term;
+                accepted += 1;
+                if next_term {
+                    let trailing_err = if idx + 1 < tokens.len() {
+                        Some(StepError::AlreadyTerminated)
+                    } else {
+                        None
+                    };
+                    return Ok(BatchAcceptResult {
+                        accepted,
+                        reached_eos: true,
+                        first_error: trailing_err,
+                    });
+                }
+            }
+            Err(
+                e @ (StepError::ConfigLimitExceeded { .. } | StepError::StackDepthExceeded { .. }),
+            ) => {
+                *configs = saved_configs;
+                *terminated = saved_terminated;
+                return Err(e);
+            }
+            Err(e) => {
+                return Ok(BatchAcceptResult {
+                    accepted,
+                    reached_eos: *terminated,
+                    first_error: Some(e),
+                });
+            }
+        }
+    }
+
+    Ok(BatchAcceptResult {
+        accepted,
+        reached_eos: *terminated,
+        first_error: None,
+    })
+}
+
+fn accept_batch_atomic_raw(
+    g: &CompiledGrammar,
+    configs: &mut Arc<[PdaConfig]>,
+    terminated: &mut bool,
+    tokens: &[u32],
+) -> Result<bool, StepError> {
+    let saved_configs = Arc::clone(configs);
+    let saved_terminated = *terminated;
+    for &tok in tokens {
+        match step_configs_token(g, configs, *terminated, tok) {
+            Ok((next_cfgs, next_term)) => {
+                *configs = next_cfgs;
+                *terminated = next_term;
+            }
+            Err(e) => {
+                *configs = saved_configs;
+                *terminated = saved_terminated;
+                return Err(e);
+            }
+        }
+    }
+    Ok(*terminated)
+}
+
 /// Active pushdown decoding state over a borrowed `CompiledGrammar`.
 #[derive(Clone, Debug)]
 pub struct MaskState<'g> {
     grammar: &'g CompiledGrammar,
-    configs: Vec<PdaConfig>,
+    configs: Arc<[PdaConfig]>,
     terminated: bool,
 }
 
 impl MaskState<'_> {
+    #[inline]
     pub fn reset(&mut self) {
-        self.configs.clear();
-        let seed = PdaConfig {
-            state: self.grammar.root_entry,
-            stack: Vec::new(),
-            stack_floor: 0,
-        };
-        let mut overflowed = false;
-        eager_pop_close(
-            &self.grammar.states,
-            seed,
-            self.grammar.limits.max_stack_depth as usize,
-            &mut self.configs,
-            &mut overflowed,
-        );
+        self.configs = Arc::clone(&self.grammar.init_configs);
         self.terminated = false;
     }
 
     #[inline]
     pub fn is_terminated(&self) -> bool {
         self.terminated
+    }
+
+    /// Capture an O(1) persistent snapshot (1 atomic refcount increment, zero heap allocation).
+    #[inline]
+    pub fn snapshot(&self) -> MaskSnapshot {
+        MaskSnapshot {
+            pda_fingerprint: self.grammar.pda_fingerprint,
+            configs: Arc::clone(&self.configs),
+            terminated: self.terminated,
+        }
+    }
+
+    /// Restore an O(1) persistent snapshot after validating its canonical `pda_fingerprint`.
+    #[inline]
+    pub fn restore(&mut self, snap: &MaskSnapshot) -> Result<(), StepError> {
+        if snap.pda_fingerprint != self.grammar.pda_fingerprint {
+            return Err(StepError::SnapshotGrammarMismatch);
+        }
+        self.configs = Arc::clone(&snap.configs);
+        self.terminated = snap.terminated;
+        Ok(())
     }
 
     /// Writes `ceil(V / 64)` packed `u64` validity bits in `<35 us` for `V = 128_000`.
@@ -229,76 +443,114 @@ impl MaskState<'_> {
     }
 
     pub fn advance_token(&mut self, token_id: u32) -> Result<bool, StepError> {
-        if self.terminated {
-            return Err(StepError::AlreadyTerminated);
-        }
-        let g = self.grammar;
-        if token_id as usize >= g.vocab_size {
-            return Err(StepError::TokenOutOfRange {
-                token_id,
-                vocab_size: g.vocab_size,
-            });
-        }
-        if token_id == g.eos_token_id {
-            if self.configs.iter().any(|c| c.state == ROOT_DONE) {
-                self.terminated = true;
-                self.configs.clear();
-                return Ok(true);
-            }
-            return Err(StepError::DisallowedToken { token_id });
-        }
-        let bytes = g.token_bytes_raw(token_id);
-        if bytes.is_empty() {
-            return Err(StepError::DisallowedToken { token_id });
-        }
-        let mut overflowed = false;
-        let next = step_configs_bytes(
-            &g.states,
-            self.configs.clone(),
-            bytes,
-            g.limits.max_stack_depth as usize,
-            &mut overflowed,
-        );
-        if overflowed {
-            return Err(StepError::ConfigLimitExceeded {
-                limit: MAX_ACTIVE_CONFIGS,
-            });
-        }
-        if next.is_empty() {
-            return Err(StepError::DisallowedToken { token_id });
-        }
+        let (next, term) =
+            step_configs_token(self.grammar, &self.configs, self.terminated, token_id)?;
         self.configs = next;
-        Ok(false)
+        self.terminated = term;
+        Ok(term)
+    }
+
+    /// Advance through the longest valid prefix of `tokens`, committing accepted tokens.
+    pub fn accept_batch(&mut self, tokens: &[u32]) -> Result<BatchAcceptResult, StepError> {
+        accept_batch_raw(
+            self.grammar,
+            &mut self.configs,
+            &mut self.terminated,
+            tokens,
+        )
+    }
+
+    /// Advance through all `tokens` atomically; rolls back in O(1) if any token fails.
+    pub fn accept_batch_atomic(&mut self, tokens: &[u32]) -> Result<bool, StepError> {
+        accept_batch_atomic_raw(
+            self.grammar,
+            &mut self.configs,
+            &mut self.terminated,
+            tokens,
+        )
+    }
+
+    /// Evaluate a validated speculative lookahead tree without mutating `self` (enforces 16 MiB cap).
+    pub fn mask_speculative_tree(
+        &self,
+        tree: &SpeculativeTree,
+    ) -> Result<SpeculativeTreeMask, StepError> {
+        let base = self.snapshot();
+        mask_speculative_tree_raw(self.grammar, &base, tree)
+    }
+
+    /// Evaluate a speculative lookahead tree into caller-supplied `[M * stride]` words.
+    pub fn mask_speculative_tree_into(
+        &self,
+        tree: &SpeculativeTree,
+        out_words: &mut [u64],
+    ) -> Result<SpeculativeTreeSummary, StepError> {
+        let base = self.snapshot();
+        mask_speculative_tree_into_raw(self.grammar, &base, tree, out_words)
+    }
+
+    /// Apply speculative lookahead masks directly to a row-major `[M * V]` `f32` logit buffer.
+    pub fn apply_speculative_tree_logits_f32(
+        &self,
+        tree: &SpeculativeTree,
+        logits_2d: &mut [f32],
+    ) -> Result<SpeculativeTreeSummary, StepError> {
+        let base = self.snapshot();
+        apply_speculative_tree_logits_f32_raw(self.grammar, &base, tree, logits_2d)
     }
 }
 
 /// Owned reference-counted decoding state (`'static`) for FFI and Python bindings.
 #[derive(Clone, Debug)]
 pub struct OwnedMaskState {
-    grammar: std::sync::Arc<CompiledGrammar>,
-    configs: Vec<PdaConfig>,
+    grammar: Arc<CompiledGrammar>,
+    configs: Arc<[PdaConfig]>,
     terminated: bool,
 }
 
 impl OwnedMaskState {
-    pub fn new(grammar: std::sync::Arc<CompiledGrammar>) -> Self {
-        let init = grammar.new_state();
+    pub fn new(grammar: Arc<CompiledGrammar>) -> Self {
+        let configs = Arc::clone(&grammar.init_configs);
         Self {
-            configs: init.configs,
-            terminated: init.terminated,
             grammar,
+            configs,
+            terminated: false,
         }
     }
 
+    #[inline]
+    pub fn grammar_arc(&self) -> Arc<CompiledGrammar> {
+        Arc::clone(&self.grammar)
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
-        let init = self.grammar.new_state();
-        self.configs = init.configs;
+        self.configs = Arc::clone(&self.grammar.init_configs);
         self.terminated = false;
     }
 
     #[inline]
     pub fn is_terminated(&self) -> bool {
         self.terminated
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> MaskSnapshot {
+        MaskSnapshot {
+            pda_fingerprint: self.grammar.pda_fingerprint,
+            configs: Arc::clone(&self.configs),
+            terminated: self.terminated,
+        }
+    }
+
+    #[inline]
+    pub fn restore(&mut self, snap: &MaskSnapshot) -> Result<(), StepError> {
+        if snap.pda_fingerprint != self.grammar.pda_fingerprint {
+            return Err(StepError::SnapshotGrammarMismatch);
+        }
+        self.configs = Arc::clone(&snap.configs);
+        self.terminated = snap.terminated;
+        Ok(())
     }
 
     pub fn write_valid_bitmask(&self, out_words: &mut [u64]) {
@@ -310,19 +562,59 @@ impl OwnedMaskState {
     }
 
     pub fn advance_token(&mut self, token_id: u32) -> Result<bool, StepError> {
-        let mut view = MaskState {
-            grammar: &self.grammar,
-            configs: std::mem::take(&mut self.configs),
-            terminated: self.terminated,
-        };
-        let res = view.advance_token(token_id);
-        self.configs = view.configs;
-        self.terminated = view.terminated;
-        res
+        let (next, term) =
+            step_configs_token(&self.grammar, &self.configs, self.terminated, token_id)?;
+        self.configs = next;
+        self.terminated = term;
+        Ok(term)
+    }
+
+    pub fn accept_batch(&mut self, tokens: &[u32]) -> Result<BatchAcceptResult, StepError> {
+        accept_batch_raw(
+            &self.grammar,
+            &mut self.configs,
+            &mut self.terminated,
+            tokens,
+        )
+    }
+
+    pub fn accept_batch_atomic(&mut self, tokens: &[u32]) -> Result<bool, StepError> {
+        accept_batch_atomic_raw(
+            &self.grammar,
+            &mut self.configs,
+            &mut self.terminated,
+            tokens,
+        )
+    }
+
+    pub fn mask_speculative_tree(
+        &self,
+        tree: &SpeculativeTree,
+    ) -> Result<SpeculativeTreeMask, StepError> {
+        let base = self.snapshot();
+        mask_speculative_tree_raw(&self.grammar, &base, tree)
+    }
+
+    pub fn mask_speculative_tree_into(
+        &self,
+        tree: &SpeculativeTree,
+        out_words: &mut [u64],
+    ) -> Result<SpeculativeTreeSummary, StepError> {
+        let base = self.snapshot();
+        mask_speculative_tree_into_raw(&self.grammar, &base, tree, out_words)
+    }
+
+    pub fn apply_speculative_tree_logits_f32(
+        &self,
+        tree: &SpeculativeTree,
+        logits_2d: &mut [f32],
+    ) -> Result<SpeculativeTreeSummary, StepError> {
+        let base = self.snapshot();
+        apply_speculative_tree_logits_f32_raw(&self.grammar, &base, tree, logits_2d)
     }
 }
 
-fn write_valid_bitmask_raw(
+pub(crate) fn write_valid_bitmask_raw(
     g: &CompiledGrammar,
     configs: &[PdaConfig],
     terminated: bool,
@@ -392,45 +684,39 @@ fn write_valid_bitmask_raw(
             }
         }
 
-        if !meta.pop_groups.is_empty() && !cfg.stack.is_empty() {
-            let ret = *cfg.stack.last().unwrap();
-            let caller_stack = &cfg.stack[..cfg.stack.len() - 1];
-            let mut floor = 0u16;
-            for (i, &r) in caller_stack.iter().enumerate() {
-                floor =
-                    floor.max((i as u16 + 1).saturating_add(g.states[r as usize].min_stack_need));
-            }
-            let mut caller_seeds = Vec::with_capacity(2);
-            let mut caller_overflow = false;
-            eager_pop_close(
-                &g.states,
-                PdaConfig {
-                    state: ret,
-                    stack: caller_stack.to_vec(),
-                    stack_floor: floor,
-                },
-                max_depth,
-                &mut caller_seeds,
-                &mut caller_overflow,
-            );
-            if !caller_seeds.is_empty() {
-                for grp in &meta.pop_groups {
-                    if depth + grp.internal_extra as usize > max_depth {
-                        continue;
-                    }
-                    let mut pop_overflow = caller_overflow;
-                    let after = step_configs_bytes(
-                        &g.states,
-                        caller_seeds.clone(),
-                        &grp.suffix,
-                        max_depth,
-                        &mut pop_overflow,
-                    );
-                    if !after.is_empty() && !pop_overflow {
-                        for &tid in &grp.token_ids {
-                            let w = tid as usize >> 6;
-                            if w < n {
-                                out_words[w] |= 1u64 << (tid & 63);
+        if !meta.pop_groups.is_empty() {
+            if let Some((ret, caller_stack)) = cfg.stack.pop() {
+                let mut caller_seeds = Vec::with_capacity(2);
+                let mut caller_overflow = false;
+                eager_pop_close(
+                    &g.states,
+                    PdaConfig {
+                        state: ret,
+                        stack: caller_stack,
+                    },
+                    max_depth,
+                    &mut caller_seeds,
+                    &mut caller_overflow,
+                );
+                if !caller_seeds.is_empty() {
+                    for grp in &meta.pop_groups {
+                        if depth + grp.internal_extra as usize > max_depth {
+                            continue;
+                        }
+                        let mut pop_overflow = caller_overflow;
+                        let after = step_configs_bytes(
+                            &g.states,
+                            &caller_seeds,
+                            &grp.suffix,
+                            max_depth,
+                            &mut pop_overflow,
+                        );
+                        if !after.is_empty() && !pop_overflow {
+                            for &tid in &grp.token_ids {
+                                let w = tid as usize >> 6;
+                                if w < n {
+                                    out_words[w] |= 1u64 << (tid & 63);
+                                }
                             }
                         }
                     }
@@ -440,7 +726,7 @@ fn write_valid_bitmask_raw(
     }
 }
 
-fn apply_logit_mask_f32_raw(
+pub(crate) fn apply_logit_mask_f32_raw(
     g: &CompiledGrammar,
     configs: &[PdaConfig],
     terminated: bool,

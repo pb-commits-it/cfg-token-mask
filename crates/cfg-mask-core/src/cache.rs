@@ -1,13 +1,15 @@
 //! `CTMK\x01` binary artifact serializer and untrusted validator (64B-aligned `[u64]` bitsets + CRC-32C).
 
 use crate::errors::CacheError;
-use crate::pda::CompiledGrammar;
+use crate::pda::{compute_pda_fingerprint, CompiledGrammar};
 use crate::pda_compile::{CompiledStateMeta, PopSuffixGroup};
 use crate::pda_graph::PdaState;
+use crate::pda_step::{eager_pop_close, PdaConfig, PersistentStack};
 use crate::pda_validate::{verify_pda_invariants, MAX_CACHE_STATES, MAX_HARD_STACK_DEPTH};
 use crate::trie::MAX_TOKEN_BYTES;
 use crate::CompileLimits;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 const HEADER_ALIGNED_LEN: usize = 128; // 88B prefix + 40B zero pad -> 64B-aligned bitset array
 
@@ -349,9 +351,36 @@ pub(crate) fn deserialize_cache(
         return Err(CacheError::VocabMismatch);
     }
     verify_pda_invariants(&states, root_entry, limits).map_err(CacheError::CorruptPayload)?;
+    let mut init_cfgs = Vec::with_capacity(4);
+    let mut init_overflow = false;
+    eager_pop_close(
+        &states,
+        PdaConfig {
+            state: root_entry,
+            stack: PersistentStack::empty(),
+        },
+        limits.max_stack_depth as usize,
+        &mut init_cfgs,
+        &mut init_overflow,
+    );
+    if init_overflow {
+        return Err(CacheError::CorruptPayload(
+            "initial config ambiguity overflow",
+        ));
+    }
+    let pda_fingerprint = compute_pda_fingerprint(
+        &vocab_sha256,
+        &grammar_sha256,
+        vocab_size,
+        eos_token_id,
+        root_entry,
+        limits,
+        &states,
+    );
     Ok(CompiledGrammar {
         vocab_sha256,
         grammar_sha256,
+        pda_fingerprint,
         vocab_size,
         eos_token_id,
         bitset_stride_u64: stride,
@@ -362,6 +391,7 @@ pub(crate) fn deserialize_cache(
         bitsets,
         token_offsets,
         token_data,
+        init_configs: Arc::from(init_cfgs),
     })
 }
 
