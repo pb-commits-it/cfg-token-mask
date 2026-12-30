@@ -14,6 +14,7 @@ use crate::json_dfa::{
 };
 use crate::json_numeric::{
     compile_constrained_json_number, has_numeric_keywords, DecimalBound, NumericConstraints,
+    MAX_DOMAIN_INT, MAX_DOMAIN_SCALED12, MAX_FRAC_DIGITS, MIN_DOMAIN_INT, MIN_DOMAIN_SCALED12,
 };
 use crate::json_primitives::{resolve_json_pointer, SchemaCtx};
 use crate::json_schema::{
@@ -106,6 +107,7 @@ struct OneOfPartitions<'a> {
     false_count: usize,
     true_count: usize,
     number_branches: Vec<NumBranch>,
+    number_out_of_domain_branches: usize,
     string_branches: Vec<StrBranch>,
     array_branches: Vec<ArrayBranch<'a>>,
     object_branches: Vec<ObjectBranch<'a>>,
@@ -118,6 +120,7 @@ impl<'a> OneOfPartitions<'a> {
             false_count: 0,
             true_count: 0,
             number_branches: Vec::new(),
+            number_out_of_domain_branches: 0,
             string_branches: Vec::new(),
             array_branches: Vec::new(),
             object_branches: Vec::new(),
@@ -176,7 +179,7 @@ pub(crate) fn lower_one_of(
     }
 
     // 3. Number partition (unifying integer + number over L_canon_num)
-    if parts.number_branches.len() == 1 {
+    if parts.number_branches.len() == 1 && parts.number_out_of_domain_branches == 0 {
         let NumBranch::Dfa { full_single, .. } = parts.number_branches.pop().unwrap();
         match full_single {
             SingleNumKind::UnconstrainedInt => alts.push(ctx.json_int()),
@@ -193,7 +196,9 @@ pub(crate) fn lower_one_of(
                 }
             }
         }
-    } else if parts.number_branches.len() >= 2 {
+    } else if parts.number_branches.len() >= 2
+        || (parts.number_branches.len() == 1 && parts.number_out_of_domain_branches > 0)
+    {
         used_special_mode = true;
         ctx.stats
             .one_of_modes
@@ -419,6 +424,11 @@ fn collect_one_of_branch<'a>(
                             canonical: canon_dfa,
                             full_single: SingleNumKind::Constrained(full_dfa),
                         });
+                    } else {
+                        let interval = NumericInterval::from_constraints(&num_constraints);
+                        if constraints_may_exceed_domain(is_int, &num_constraints, interval) {
+                            parts.number_out_of_domain_branches += 1;
+                        }
                     }
                 }
             }
@@ -860,13 +870,229 @@ impl<'a> ObjectDescriptor<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct IntervalBound {
+    value: DecimalBound,
+    inclusive: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NumericInterval {
+    lower: Option<IntervalBound>,
+    upper: Option<IntervalBound>,
+}
+
+impl NumericInterval {
+    fn full() -> Self {
+        Self {
+            lower: None,
+            upper: None,
+        }
+    }
+
+    fn point(value: DecimalBound) -> Self {
+        let b = IntervalBound {
+            value,
+            inclusive: true,
+        };
+        Self {
+            lower: Some(b),
+            upper: Some(b),
+        }
+    }
+
+    fn tighter_lower(a: Option<IntervalBound>, b: Option<IntervalBound>) -> Option<IntervalBound> {
+        match (a, b) {
+            (Some(x), Some(y)) => match x.value.cmp(&y.value) {
+                std::cmp::Ordering::Greater => Some(x),
+                std::cmp::Ordering::Less => Some(y),
+                std::cmp::Ordering::Equal => Some(IntervalBound {
+                    value: x.value,
+                    inclusive: x.inclusive && y.inclusive,
+                }),
+            },
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn tighter_upper(a: Option<IntervalBound>, b: Option<IntervalBound>) -> Option<IntervalBound> {
+        match (a, b) {
+            (Some(x), Some(y)) => match x.value.cmp(&y.value) {
+                std::cmp::Ordering::Less => Some(x),
+                std::cmp::Ordering::Greater => Some(y),
+                std::cmp::Ordering::Equal => Some(IntervalBound {
+                    value: x.value,
+                    inclusive: x.inclusive && y.inclusive,
+                }),
+            },
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn looser_lower(a: Option<IntervalBound>, b: Option<IntervalBound>) -> Option<IntervalBound> {
+        match (a, b) {
+            (Some(x), Some(y)) => match x.value.cmp(&y.value) {
+                std::cmp::Ordering::Less => Some(x),
+                std::cmp::Ordering::Greater => Some(y),
+                std::cmp::Ordering::Equal => Some(IntervalBound {
+                    value: x.value,
+                    inclusive: x.inclusive || y.inclusive,
+                }),
+            },
+            _ => None,
+        }
+    }
+
+    fn looser_upper(a: Option<IntervalBound>, b: Option<IntervalBound>) -> Option<IntervalBound> {
+        match (a, b) {
+            (Some(x), Some(y)) => match x.value.cmp(&y.value) {
+                std::cmp::Ordering::Greater => Some(x),
+                std::cmp::Ordering::Less => Some(y),
+                std::cmp::Ordering::Equal => Some(IntervalBound {
+                    value: x.value,
+                    inclusive: x.inclusive || y.inclusive,
+                }),
+            },
+            _ => None,
+        }
+    }
+
+    fn from_constraints(nc: &NumericConstraints) -> Self {
+        let lower = Self::tighter_lower(
+            nc.minimum.map(|value| IntervalBound {
+                value,
+                inclusive: true,
+            }),
+            nc.exclusive_minimum.map(|value| IntervalBound {
+                value,
+                inclusive: false,
+            }),
+        );
+        let upper = Self::tighter_upper(
+            nc.maximum.map(|value| IntervalBound {
+                value,
+                inclusive: true,
+            }),
+            nc.exclusive_maximum.map(|value| IntervalBound {
+                value,
+                inclusive: false,
+            }),
+        );
+        Self { lower, upper }
+    }
+
+    fn is_empty_real(&self) -> bool {
+        if let (Some(lo), Some(hi)) = (self.lower, self.upper) {
+            lo.value > hi.value || (lo.value == hi.value && !(lo.inclusive && hi.inclusive))
+        } else {
+            false
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            lower: Self::tighter_lower(self.lower, other.lower),
+            upper: Self::tighter_upper(self.upper, other.upper),
+        }
+    }
+
+    fn is_disjoint_real(&self, other: &Self) -> bool {
+        self.intersect(*other).is_empty_real()
+    }
+
+    fn union_hull(self, other: Self) -> Self {
+        Self {
+            lower: Self::looser_lower(self.lower, other.lower),
+            upper: Self::looser_upper(self.upper, other.upper),
+        }
+    }
+}
+
+/// Returns `true` when Draft 2020-12 solutions of `(is_int, nc)` may include JSON numbers outside
+/// the exact 18-integer-digit / 12-fraction-digit canonical DFA domain (`L_canon_num`).
+fn constraints_may_exceed_domain(
+    is_int: bool,
+    nc: &NumericConstraints,
+    interval: NumericInterval,
+) -> bool {
+    if interval.is_empty_real() {
+        return false;
+    }
+    if is_int {
+        let min_dom = DecimalBound::from_i128(MIN_DOMAIN_INT);
+        let max_dom = DecimalBound::from_i128(MAX_DOMAIN_INT);
+        let lower_ok = interval.lower.is_some_and(|lo| lo.value >= min_dom);
+        let upper_ok = interval.upper.is_some_and(|hi| hi.value <= max_dom);
+        return !(lower_ok && upper_ok);
+    }
+    let min_dom_dec = DecimalBound::normalize(MIN_DOMAIN_SCALED12, -i32::from(MAX_FRAC_DIGITS));
+    let max_dom_dec = DecimalBound::normalize(MAX_DOMAIN_SCALED12, -i32::from(MAX_FRAC_DIGITS));
+    let (Some(lo), Some(hi)) = (interval.lower, interval.upper) else {
+        return true;
+    };
+    if lo.value < min_dom_dec || hi.value > max_dom_dec {
+        return true;
+    }
+    if lo.value == hi.value && lo.inclusive && hi.inclusive {
+        return lo.value.canonical_spelling_in_domain().is_none();
+    }
+    // Non-degenerate real interval: stays within 12 fractional digits only if `multipleOf` has scale <= 12.
+    !nc.multiple_of
+        .is_some_and(|mo| mo.exp10 >= -i32::from(MAX_FRAC_DIGITS))
+}
+
+struct NumericDomain {
+    /// Exact canonical DFA over `L_canon_num` for `M ∩ D`.
+    in_domain: Option<ByteDfa>,
+    /// Conservative flag: `true` if `M \ D` may be non-empty.
+    may_exceed_domain: bool,
+    /// Sound outer real-interval bound (`M ⊆ interval`); `None` iff `M = ∅`.
+    interval: Option<NumericInterval>,
+}
+
+impl NumericDomain {
+    fn empty() -> Self {
+        Self {
+            in_domain: None,
+            may_exceed_domain: false,
+            interval: None,
+        }
+    }
+
+    fn full(canon_num: ByteDfa) -> Self {
+        Self {
+            in_domain: Some(canon_num),
+            may_exceed_domain: true,
+            interval: Some(NumericInterval::full()),
+        }
+    }
+
+    fn is_disjoint(&self, other: &Self, lim: crate::CompileLimits) -> Result<bool, CompileError> {
+        let (Some(ia), Some(ib)) = (self.interval, other.interval) else {
+            return Ok(true);
+        };
+        if ia.is_disjoint_real(&ib) {
+            return Ok(true);
+        }
+        if self.may_exceed_domain && other.may_exceed_domain {
+            return Ok(false);
+        }
+        match (&self.in_domain, &other.in_domain) {
+            (Some(a), Some(b)) => a.is_disjoint(b, lim),
+            _ => Ok(true),
+        }
+    }
+}
+
 /// Conservative over-approximation of the JSON value set matched by a discriminator property schema.
 /// Two properties are provably disjoint iff their `ValueDomain`s have empty intersection.
 struct ValueDomain {
     null: bool,
     bool_false: bool,
     bool_true: bool,
-    number: Option<ByteDfa>, // canonical over L_canon_num
+    number: NumericDomain,
     string: Option<ByteDfa>, // decoded UTF-8
     array: bool,
     object: bool,
@@ -878,7 +1104,7 @@ impl ValueDomain {
             null: true,
             bool_false: true,
             bool_true: true,
-            number: Some(ctx.canonical_num_dfa()?),
+            number: NumericDomain::full(ctx.canonical_num_dfa()?),
             string: Some(ctx.decoded_any_str_dfa()?),
             array: true,
             object: true,
@@ -890,7 +1116,7 @@ impl ValueDomain {
             null: false,
             bool_false: false,
             bool_true: false,
-            number: None,
+            number: NumericDomain::empty(),
             string: None,
             array: false,
             object: false,
@@ -906,10 +1132,8 @@ impl ValueDomain {
         {
             return Ok(false);
         }
-        if let (Some(a), Some(b)) = (&self.number, &other.number) {
-            if !a.is_disjoint(b, ctx.lim)? {
-                return Ok(false);
-            }
+        if !self.number.is_disjoint(&other.number, ctx.lim)? {
+            return Ok(false);
         }
         if let (Some(a), Some(b)) = (&self.string, &other.string) {
             if !a.is_disjoint(b, ctx.lim)? {
@@ -947,10 +1171,16 @@ fn extract_value_domain(
                         Value::Bool(true) => dom.bool_true = true,
                         Value::Number(ref n) => {
                             let db = DecimalBound::from_json_number(n)?;
-                            let Some(sp) = db.canonical_spelling_in_domain() else {
-                                return ValueDomain::full(ctx);
-                            };
-                            num_dfas.push(ByteDfa::from_literal_bytes(sp.as_bytes(), ctx.lim)?);
+                            let pt = NumericInterval::point(db);
+                            dom.number.interval = Some(match dom.number.interval {
+                                Some(prev) => prev.union_hull(pt),
+                                None => pt,
+                            });
+                            if let Some(sp) = db.canonical_spelling_in_domain() {
+                                num_dfas.push(ByteDfa::from_literal_bytes(sp.as_bytes(), ctx.lim)?);
+                            } else {
+                                dom.number.may_exceed_domain = true;
+                            }
                         }
                         Value::String(ref s) => {
                             str_dfas.push(ByteDfa::from_literal_bytes(s.as_bytes(), ctx.lim)?);
@@ -961,7 +1191,7 @@ fn extract_value_domain(
                 }
                 if !num_dfas.is_empty() {
                     let refs: Vec<&ByteDfa> = num_dfas.iter().collect();
-                    dom.number = Some(ByteDfa::union_all(&refs, ctx.lim)?);
+                    dom.number.in_domain = Some(ByteDfa::union_all(&refs, ctx.lim)?);
                 }
                 if !str_dfas.is_empty() {
                     let refs: Vec<&ByteDfa> = str_dfas.iter().collect();
@@ -980,17 +1210,23 @@ fn extract_value_domain(
             if mask.allows_all_numbers() || mask.allows_only_integers() {
                 let is_int = mask.allows_only_integers();
                 let nc = NumericConstraints::parse_from_obj(obj)?;
-                let dfa = if !has_numeric_keywords(obj) {
-                    if is_int {
-                        ctx.canonical_int_dfa()?
+                let interval = NumericInterval::from_constraints(&nc);
+                if !interval.is_empty_real() {
+                    let may_exceed = constraints_may_exceed_domain(is_int, &nc, interval);
+                    let dfa = if !has_numeric_keywords(obj) {
+                        if is_int {
+                            ctx.canonical_int_dfa()?
+                        } else {
+                            ctx.canonical_num_dfa()?
+                        }
                     } else {
-                        ctx.canonical_num_dfa()?
-                    }
-                } else {
-                    compile_constrained_json_number(is_int, &nc, true, ctx.lim)?
-                };
-                if !dfa.is_empty() {
-                    dom.number = Some(dfa);
+                        compile_constrained_json_number(is_int, &nc, true, ctx.lim)?
+                    };
+                    dom.number = NumericDomain {
+                        in_domain: (!dfa.is_empty()).then_some(dfa),
+                        may_exceed_domain: may_exceed,
+                        interval: Some(interval),
+                    };
                 }
             }
             if mask.has_string() {

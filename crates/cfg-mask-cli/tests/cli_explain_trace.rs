@@ -352,5 +352,54 @@ fn cli_trace_streaming_stdin_ndjson_tokens_and_rejection_hints() {
         .unwrap();
     assert_eq!(out_budget.status.code(), Some(2));
 
+    // 5. Crafted .cfgm with valid CRC-32C and section offset past EOF must exit 2 (never panic/101)
+    let mut crafted_cfgm = fs::read(&cfgm_path).unwrap();
+    crafted_cfgm[132..140].copy_from_slice(&1_048_576u64.to_le_bytes());
+    let crc32c = |data: &[u8]| -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            }
+        }
+        !crc
+    };
+    let pcrc = crc32c(&crafted_cfgm[128..]);
+    crafted_cfgm[120..124].copy_from_slice(&pcrc.to_le_bytes());
+    let hcrc = crc32c(&crafted_cfgm[0..124]);
+    crafted_cfgm[124..128].copy_from_slice(&hcrc.to_le_bytes());
+    let crafted_path = dir.join("past_eof.cfgm");
+    fs::write(&crafted_path, &crafted_cfgm).unwrap();
+
+    let out_exp_oob = Command::new(bin())
+        .args([
+            "explain",
+            "--cache",
+            crafted_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_exp_oob.status.code(), Some(2));
+
+    let mut child_oob = Command::new(bin())
+        .args([
+            "trace",
+            "--cache",
+            crafted_path.to_str().unwrap(),
+            "--input",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_oob.stdin.as_mut().unwrap().write_all(b"{}").unwrap();
+    let out_tr_oob = child_oob.wait_with_output().unwrap();
+    assert_eq!(out_tr_oob.status.code(), Some(2));
+
     let _ = fs::remove_dir_all(&dir);
 }

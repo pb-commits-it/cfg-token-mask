@@ -545,8 +545,12 @@ fn parse_header_and_directory(bytes: &[u8]) -> Result<ParsedHeader<'_>, CacheErr
                 "unaligned, non-monotonic, or overlapping section",
             ));
         }
+        if off > bytes.len() {
+            return Err(CacheError::Truncated);
+        }
         // Any inter-section alignment padding must be zero.
-        if bytes[min_next_off..off].iter().any(|&b| b != 0) {
+        let inter_pad = bytes.get(min_next_off..off).ok_or(CacheError::Truncated)?;
+        if inter_pad.iter().any(|&b| b != 0) {
             return Err(CacheError::CorruptPayload(
                 "non-zero padding between sections",
             ));
@@ -554,15 +558,11 @@ fn parse_header_and_directory(bytes: &[u8]) -> Result<ParsedHeader<'_>, CacheErr
         let end = off
             .checked_add(len)
             .ok_or(CacheError::CorruptPayload("section end overflow"))?;
-        if end > bytes.len() {
-            return Err(CacheError::Truncated);
-        }
-        slices[idx] = &bytes[off..end];
+        let sec_slice = bytes.get(off..end).ok_or(CacheError::Truncated)?;
+        slices[idx] = sec_slice;
         min_next_off = align64(end)?;
-        if min_next_off > bytes.len() {
-            return Err(CacheError::Truncated);
-        }
-        if bytes[end..min_next_off].iter().any(|&b| b != 0) {
+        let tail_pad = bytes.get(end..min_next_off).ok_or(CacheError::Truncated)?;
+        if tail_pad.iter().any(|&b| b != 0) {
             return Err(CacheError::CorruptPayload("non-zero section tail padding"));
         }
     }
@@ -989,7 +989,9 @@ fn decode_trie_section(
     let mut tokens = Vec::with_capacity(vocab_size);
     for pair in token_offsets.windows(2) {
         let (s, e) = (pair[0] as usize, pair[1] as usize);
-        let tok = &token_data[s..e];
+        let tok = token_data
+            .get(s..e)
+            .ok_or(CacheError::CorruptPayload("corrupt TRIE token offset"))?;
         if tok.len() > MAX_TOKEN_BYTES {
             return Err(CacheError::CorruptPayload(
                 "embedded token exceeds MAX_TOKEN_BYTES",

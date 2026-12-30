@@ -1462,3 +1462,204 @@ fn independent_semantic_oracle_validates_extended_random_walks() {
         }
     }
 }
+
+#[test]
+fn one_of_out_of_domain_numeric_discriminators_fail_closed() {
+    let vocab = byte_vocab_256();
+
+    // Out-of-domain numeric discriminators overlapping unconstrained number / integer / true / absent
+    // must fail closed instead of proving false disjointness and emitting dual-matching values.
+    let overlapping_cases = [
+        (
+            r#"{"oneOf":[{"type":"object","properties":{"k":{"type":"number","minimum":1e20}},"required":["k"]},{"type":"object","properties":{"k":{"type":"number"}},"required":["k"]}]}"#,
+            br#"{"k":1e20}"#.as_slice(),
+        ),
+        (
+            r#"{"oneOf":[{"type":"object","properties":{"k":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1e-12}},"required":["k"]},{"type":"object","properties":{"k":{"type":"number"}},"required":["k"]}]}"#,
+            br#"{"k":5e-13}"#.as_slice(),
+        ),
+        (
+            r#"{"oneOf":[{"type":"object","properties":{"k":{"type":"integer","minimum":1000000000000000000}},"required":["k"]},{"type":"object","properties":{"k":true},"required":["k"]}]}"#,
+            br#"{"k":1e18}"#.as_slice(),
+        ),
+        (
+            r#"{"oneOf":[{"type":"object","properties":{"k":{"type":"number","minimum":1e20}},"required":["k"]},{"type":"object","required":["k"]}]}"#,
+            br#"{"k":1e20}"#.as_slice(),
+        ),
+    ];
+
+    for (schema, witness) in overlapping_cases {
+        let res = CompiledGrammar::compile_json_schema(schema, &vocab, CompileLimits::default());
+        assert!(
+            matches!(res, Err(cfg_mask_core::CompileError::InvalidJsonSchema(_))),
+            "overlapping out-of-domain numeric discriminator must fail closed for {schema} (witness {:?}): {res:?}",
+            String::from_utf8_lossy(witness)
+        );
+    }
+
+    // Scalar oneOf with an out-of-domain numeric branch must never emit values matching both branches.
+    let scalar_hi = CompiledGrammar::compile_json_schema(
+        r#"{"oneOf":[{"type":"number","minimum":1e20},{"type":"number"}]}"#,
+        &vocab,
+        CompileLimits::default(),
+    )
+    .unwrap();
+    assert!(!trace_instance_bytes(&scalar_hi, 1, b"1e20"));
+    assert!(!trace_instance_bytes(&scalar_hi, 1, b"1E21"));
+    assert!(trace_instance_bytes(&scalar_hi, 1, b"42.5"));
+
+    let scalar_tiny = CompiledGrammar::compile_json_schema(
+        r#"{"oneOf":[{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1e-12},{"type":"number"}]}"#,
+        &vocab,
+        CompileLimits::default(),
+    )
+    .unwrap();
+    assert!(!trace_instance_bytes(&scalar_tiny, 1, b"5e-13"));
+    assert!(trace_instance_bytes(&scalar_tiny, 1, b"0"));
+    assert!(trace_instance_bytes(&scalar_tiny, 1, b"0.5"));
+
+    // Genuinely disjoint real intervals remain provably disjoint and compile cleanly.
+    let disjoint_ranges = CompiledGrammar::compile_json_schema(
+        r#"{"oneOf":[{"type":"object","properties":{"k":{"type":"number","minimum":0,"maximum":1}},"required":["k"],"additionalProperties":false},{"type":"object","properties":{"k":{"type":"number","exclusiveMinimum":1,"maximum":2}},"required":["k"],"additionalProperties":false}]}"#,
+        &vocab,
+        CompileLimits::default(),
+    )
+    .unwrap();
+    assert!(trace_instance_bytes(&disjoint_ranges, 1, br#"{"k":0.5}"#));
+    assert!(trace_instance_bytes(&disjoint_ranges, 1, br#"{"k":1}"#));
+    assert!(trace_instance_bytes(&disjoint_ranges, 1, br#"{"k":1.5}"#));
+    assert!(!trace_instance_bytes(&disjoint_ranges, 1, br#"{"k":2.5}"#));
+}
+
+#[test]
+fn min_length_zero_with_pattern_preserves_non_ascii_utf8_in_plain_and_one_of() {
+    let vocab = byte_vocab_256();
+
+    // Plain schema: minLength 0 + pattern (no maxLength) must accept multi-byte UTF-8 scalars.
+    let g_plain = CompiledGrammar::compile_json_schema(
+        r#"{"type":"string","minLength":0,"pattern":"x"}"#,
+        &vocab,
+        CompileLimits::default(),
+    )
+    .unwrap();
+    assert!(trace_instance_bytes(&g_plain, 1, "\"éx\"".as_bytes()));
+    assert!(trace_instance_bytes(&g_plain, 1, "\"🦀x\"".as_bytes()));
+    assert!(trace_instance_bytes(&g_plain, 1, br#""x""#));
+    assert!(!trace_instance_bytes(&g_plain, 1, "\"é\"".as_bytes()));
+
+    let g_non_ascii_pat = CompiledGrammar::compile_json_schema(
+        r#"{"type":"string","minLength":0,"pattern":"^é"}"#,
+        &vocab,
+        CompileLimits::default(),
+    )
+    .unwrap();
+    assert!(trace_instance_bytes(
+        &g_non_ascii_pat,
+        1,
+        "\"é\"".as_bytes()
+    ));
+    assert!(trace_instance_bytes(
+        &g_non_ascii_pat,
+        1,
+        "\"éa\"".as_bytes()
+    ));
+    assert!(!trace_instance_bytes(&g_non_ascii_pat, 1, br#""a""#));
+
+    // Scalar oneOf: "éx" matches both branches and must be rejected.
+    let g_oneof = CompiledGrammar::compile_json_schema(
+        r#"{"oneOf":[{"type":"string","minLength":0,"pattern":"x"},{"type":"string"}]}"#,
+        &vocab,
+        CompileLimits::default(),
+    )
+    .unwrap();
+    assert!(!trace_instance_bytes(&g_oneof, 1, "\"éx\"".as_bytes()));
+    assert!(!trace_instance_bytes(&g_oneof, 1, "\"🦀x\"".as_bytes()));
+    assert!(!trace_instance_bytes(&g_oneof, 1, br#""x""#));
+    assert!(trace_instance_bytes(&g_oneof, 1, "\"é\"".as_bytes()));
+    assert!(trace_instance_bytes(&g_oneof, 1, "\"🦀\"".as_bytes()));
+    assert!(trace_instance_bytes(&g_oneof, 1, br#""""#));
+
+    // Object tagged-union discriminator with minLength 0 + non-ASCII pattern overlaps plain string.
+    let obj_overlap = r#"{"oneOf":[{"type":"object","properties":{"k":{"type":"string","minLength":0,"pattern":"^é"}},"required":["k"]},{"type":"object","properties":{"k":{"type":"string"}},"required":["k"]}]}"#;
+    assert!(matches!(
+        CompiledGrammar::compile_json_schema(obj_overlap, &vocab, CompileLimits::default()),
+        Err(cfg_mask_core::CompileError::InvalidJsonSchema(_))
+    ));
+}
+
+#[test]
+fn const_and_enum_sibling_ref_dag_is_linear_and_bounded() {
+    let vocab = byte_vocab_256();
+
+    let build_dag_schema = |depth: usize, combinator: &str, fanout: usize, leaf: Value| -> String {
+        let mut defs = serde_json::Map::new();
+        for i in 0..depth {
+            let next_ref = serde_json::json!({ "$ref": format!("#/$defs/d{}", i + 1) });
+            let branches: Vec<Value> = (0..fanout).map(|_| next_ref.clone()).collect();
+            let mut node = serde_json::Map::new();
+            node.insert(combinator.to_string(), Value::Array(branches));
+            defs.insert(format!("d{i}"), Value::Object(node));
+        }
+        defs.insert(format!("d{depth}"), leaf);
+        serde_json::json!({
+            "$defs": defs,
+            "const": [1],
+            "items": { "$ref": "#/$defs/d0" }
+        })
+        .to_string()
+    };
+
+    // Depth-30 2-way oneOf DAG (2^30 paths without memoization) must fail closed promptly.
+    let dag_oneof_2 = build_dag_schema(30, "oneOf", 2, serde_json::json!({"type": "integer"}));
+    let t0 = std::time::Instant::now();
+    let res0 = CompiledGrammar::compile_json_schema(&dag_oneof_2, &vocab, CompileLimits::default());
+    assert!(
+        matches!(
+            res0,
+            Err(cfg_mask_core::CompileError::UnproductiveGrammar(_)
+                | cfg_mask_core::CompileError::DfaStateLimitExceeded { .. })
+        ),
+        "depth-30 2-way oneOf DAG must fail closed: {res0:?}"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "depth-30 2-way oneOf DAG took {:?}",
+        t0.elapsed()
+    );
+
+    // Depth-30 2-way anyOf with never-matching leaf must fail closed promptly.
+    let dag_anyof_nomatch = build_dag_schema(30, "anyOf", 2, serde_json::json!({"type": "string"}));
+    let t1 = std::time::Instant::now();
+    let res1 =
+        CompiledGrammar::compile_json_schema(&dag_anyof_nomatch, &vocab, CompileLimits::default());
+    assert!(
+        matches!(
+            res1,
+            Err(cfg_mask_core::CompileError::UnproductiveGrammar(_)
+                | cfg_mask_core::CompileError::DfaStateLimitExceeded { .. })
+        ),
+        "depth-30 non-matching anyOf DAG must fail closed: {res1:?}"
+    );
+    assert!(t1.elapsed() < std::time::Duration::from_secs(2));
+
+    // Depth-30 3-way oneOf DAG (3^30 paths without memoization) must fail closed promptly.
+    let dag_oneof_3 = build_dag_schema(30, "oneOf", 3, serde_json::json!({"type": "integer"}));
+    let t2 = std::time::Instant::now();
+    let res2 = CompiledGrammar::compile_json_schema(&dag_oneof_3, &vocab, CompileLimits::default());
+    assert!(matches!(
+        res2,
+        Err(cfg_mask_core::CompileError::UnproductiveGrammar(_)
+            | cfg_mask_core::CompileError::DfaStateLimitExceeded { .. })
+    ));
+    assert!(t2.elapsed() < std::time::Duration::from_secs(2));
+
+    // Depth-30 matching 2-way anyOf DAG compiles promptly and accepts [1].
+    let dag_anyof_match = build_dag_schema(30, "anyOf", 2, serde_json::json!({"type": "integer"}));
+    let t3 = std::time::Instant::now();
+    let g_ok =
+        CompiledGrammar::compile_json_schema(&dag_anyof_match, &vocab, CompileLimits::default())
+            .expect("depth-30 matching anyOf DAG should compile in linear time");
+    assert!(t3.elapsed() < std::time::Duration::from_secs(2));
+    assert!(trace_instance_bytes(&g_ok, 1, b"[1]"));
+    assert!(!trace_instance_bytes(&g_ok, 1, b"[2]"));
+}

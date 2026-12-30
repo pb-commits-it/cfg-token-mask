@@ -366,7 +366,10 @@ fn compile_utf8_lead_length_dfa(
             return Ok(ByteDfa::empty());
         }
     }
-    let limit_k = max_len.unwrap_or(min_len) as usize;
+    let limit_k = match max_len {
+        Some(mx) => mx as usize,
+        None => min_len.max(1) as usize,
+    };
     if limit_k.saturating_add(2) > lim.max_dfa_states as usize {
         return Err(CompileError::DfaStateLimitExceeded {
             limit: lim.max_dfa_states,
@@ -414,7 +417,7 @@ pub(crate) fn compile_decoded_json_string_dfa(
     match pattern {
         Some(pat) => {
             let pat_dfa = ByteDfa::compile_json_pattern(pat, lim)?;
-            if min_len.is_none() && max_len.is_none() {
+            if min_len.unwrap_or(0) == 0 && max_len.is_none() {
                 return Ok(pat_dfa);
             }
             let lead_len = compile_utf8_lead_length_dfa(min_len.unwrap_or(0), max_len, lim)?;

@@ -175,4 +175,54 @@ proptest! {
         // Random byte streams must return Err cleanly without panicking or OOMing.
         prop_assert!(cfg_mask_core::CompiledArtifact::from_cfgm_bytes(&garbage, None, None).is_err());
     }
+
+    #[test]
+    fn prop_cfgm_resigned_header_and_directory_mutations_never_panic(
+        mut_offset in 0usize..192,
+        mut_val in any::<u64>(),
+        mut_width in 0u8..=2
+    ) {
+        fn crc32c_ref(data: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = 0u32.wrapping_sub(crc & 1);
+                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+                }
+            }
+            !crc
+        }
+
+        let vocab = fuzz_vocab();
+        let g = CompiledGrammar::compile_ebnf(
+            r#"root ::= "(" root ")" | "a" ;"#,
+            &vocab,
+            CompileLimits::default(),
+        )
+        .unwrap();
+        let mut crafted = g.to_cfgm_bytes(&vocab).unwrap();
+        let raw_bytes = mut_val.to_le_bytes();
+        let width = match mut_width {
+            0 => 1usize,
+            1 => 4usize,
+            _ => 8usize,
+        };
+        let start = mut_offset.min(192 - width);
+        // Align 64-byte offsets occasionally to exercise post-alignment section-directory paths.
+        if start >= 128 && width == 8 && (start - 128) % 16 == 4 {
+            let aligned = mut_val & !63u64;
+            crafted[start..start + 8].copy_from_slice(&aligned.to_le_bytes());
+        } else {
+            crafted[start..start + width].copy_from_slice(&raw_bytes[..width]);
+        }
+        // Recompute both payload and header CRCs so mutations reach post-CRC validation logic.
+        let payload_crc = crc32c_ref(&crafted[128..]);
+        crafted[120..124].copy_from_slice(&payload_crc.to_le_bytes());
+        let header_crc = crc32c_ref(&crafted[0..124]);
+        crafted[124..128].copy_from_slice(&header_crc.to_le_bytes());
+
+        let _ = cfg_mask_core::CompiledArtifact::from_cfgm_bytes(&crafted, None, None);
+        let _ = CompiledGrammar::from_cfgm_bytes_with_vocab(&crafted, &vocab, None);
+    }
 }

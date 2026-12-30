@@ -640,4 +640,45 @@ fn crafted_crc32c_adversarial_cfgm_vectors_all_fail_closed() {
         CompiledArtifact::from_cfgm_bytes(&bad_need, None, None),
         Err(CacheError::CorruptPayload(_))
     ));
+
+    // 15. Section directory offsets past EOF (1 MiB and 2^63, 64-byte aligned, valid CRC-32C)
+    //     for all four sections (TRIE, BITS, PDAS, INIT) must return Err(Truncated) without panicking.
+    for sec_idx in 0..4usize {
+        for bad_off in [1_048_576u64, 1u64 << 63, !63u64] {
+            let mut crafted = valid.clone();
+            let off_pos = 128 + sec_idx * 16 + 4;
+            crafted[off_pos..off_pos + 8].copy_from_slice(&bad_off.to_le_bytes());
+            resign_cfgm_crcs(&mut crafted);
+            assert_eq!(
+                CompiledArtifact::from_cfgm_bytes(&crafted, None, None).unwrap_err(),
+                CacheError::Truncated,
+                "standalone load must return Truncated for section {sec_idx} offset {bad_off}"
+            );
+            assert_eq!(
+                CompiledArtifact::from_cfgm_bytes_with_budget(
+                    &crafted,
+                    None,
+                    None,
+                    DEFAULT_MAX_CFGM_DECODED_BYTES
+                )
+                .unwrap_err(),
+                CacheError::Truncated
+            );
+            assert_eq!(
+                CompiledGrammar::from_cfgm_bytes_with_vocab(&crafted, &vocab, None).unwrap_err(),
+                CacheError::Truncated,
+                "with-vocab load must return Truncated for section {sec_idx} offset {bad_off}"
+            );
+            assert_eq!(
+                CompiledGrammar::from_cfgm_bytes_with_vocab_and_budget(
+                    &crafted,
+                    &vocab,
+                    None,
+                    DEFAULT_MAX_CFGM_DECODED_BYTES
+                )
+                .unwrap_err(),
+                CacheError::Truncated
+            );
+        }
+    }
 }

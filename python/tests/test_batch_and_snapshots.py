@@ -355,3 +355,32 @@ def test_optional_numpy_2d_parity_and_layout_rejections() -> None:
     misaligned = np.ndarray(shape=(2, v), dtype=np.float32, buffer=raw, offset=1)
     with pytest.raises(BufferError):
         cfg_token_mask.apply_mask_batch(matchers, misaligned)
+
+
+def test_cfgm_past_eof_section_offsets_raise_value_error_not_panic() -> None:
+    vocab, _ = make_byte_vocab_with_fragments()
+    g = cfg_token_mask.CompiledGrammar.from_json_schema('{"type":"integer"}', vocab)
+    valid = bytearray(g.to_cfgm_bytes(vocab))
+
+    def crc32c(data: bytes | bytearray) -> int:
+        crc = 0xFFFFFFFF
+        for b in data:
+            crc ^= b
+            for _ in range(8):
+                mask = -(crc & 1) & 0xFFFFFFFF
+                crc = (crc >> 1) ^ (0x82F63B78 & mask)
+        return (~crc) & 0xFFFFFFFF
+
+    for sec_idx in range(4):
+        for bad_off in (1_048_576, 1 << 63):
+            crafted = bytearray(valid)
+            pos = 128 + sec_idx * 16 + 4
+            crafted[pos : pos + 8] = bad_off.to_bytes(8, "little")
+            crafted[120:124] = crc32c(crafted[128:]).to_bytes(4, "little")
+            crafted[124:128] = crc32c(crafted[:124]).to_bytes(4, "little")
+            raw = bytes(crafted)
+            with pytest.raises(ValueError):
+                cfg_token_mask.CompiledGrammar.from_cfgm_bytes(raw)
+            with pytest.raises(ValueError):
+                cfg_token_mask.CompiledGrammar.from_cfgm_bytes_with_vocab(raw, vocab)
+

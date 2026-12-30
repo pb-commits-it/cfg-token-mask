@@ -612,11 +612,19 @@ pub(crate) fn filter_const_enum_candidates(
     };
 
     let mut out: Vec<Value> = Vec::new();
-    for cand in raw_candidates {
+    let mut seen_buckets: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut pat_cache: std::collections::HashMap<String, ByteDfa> =
+        std::collections::HashMap::new();
+    let mut memo: std::collections::HashMap<(usize, usize), bool> =
+        std::collections::HashMap::new();
+
+    for cand in &raw_candidates {
+        memo.clear();
         if !literal_matches_siblings(
-            ctx.root_doc,
+            ctx,
             obj,
-            &cand,
+            cand,
             eff_types,
             &nc,
             min_l,
@@ -624,21 +632,73 @@ pub(crate) fn filter_const_enum_candidates(
             pat_dfa.as_ref(),
             min_items,
             max_items,
-            ctx.lim,
             0,
+            &mut memo,
+            &mut pat_cache,
         )? {
             continue;
         }
-        if !out.iter().any(|x| json_value_equal(x, &cand)) {
-            out.push(cand);
+        let h = json_value_hash(cand);
+        let bucket = seen_buckets.entry(h).or_default();
+        if !bucket.iter().any(|&idx| json_value_equal(&out[idx], cand)) {
+            bucket.push(out.len());
+            out.push(cand.clone());
         }
     }
     Ok(out)
 }
 
+fn json_value_hash(v: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fn hash_into<H: std::hash::Hasher>(v: &Value, h: &mut H) {
+        match v {
+            Value::Null => 0u8.hash(h),
+            Value::Bool(b) => {
+                1u8.hash(h);
+                b.hash(h);
+            }
+            Value::Number(n) => {
+                2u8.hash(h);
+                if let Ok(db) = DecimalBound::from_json_number(n) {
+                    db.mantissa.hash(h);
+                    db.exp10.hash(h);
+                } else {
+                    n.to_string().hash(h);
+                }
+            }
+            Value::String(s) => {
+                3u8.hash(h);
+                s.hash(h);
+            }
+            Value::Array(arr) => {
+                4u8.hash(h);
+                arr.len().hash(h);
+                for el in arr {
+                    hash_into(el, h);
+                }
+            }
+            Value::Object(map) => {
+                5u8.hash(h);
+                map.len().hash(h);
+                let mut acc = 0u64;
+                for (k, val) in map {
+                    let mut eh = std::collections::hash_map::DefaultHasher::new();
+                    k.hash(&mut eh);
+                    hash_into(val, &mut eh);
+                    acc ^= eh.finish().rotate_left(13);
+                }
+                acc.hash(h);
+            }
+        }
+    }
+    hash_into(v, &mut h);
+    h.finish()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn literal_matches_siblings(
-    root: &Value,
+    ctx: &mut SchemaCtx<'_>,
     obj: &Map<String, Value>,
     val: &Value,
     eff_types: Option<TypeMask>,
@@ -648,9 +708,11 @@ fn literal_matches_siblings(
     pat_dfa: Option<&ByteDfa>,
     min_items: Option<u32>,
     max_items: Option<u32>,
-    lim: CompileLimits,
     depth: usize,
+    memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    pat_cache: &mut std::collections::HashMap<String, ByteDfa>,
 ) -> Result<bool, CompileError> {
+    ctx.charge_ir(1)?;
     if let Some(mask) = eff_types {
         if !mask.matches_value(val)? {
             return Ok(false);
@@ -699,7 +761,8 @@ fn literal_matches_siblings(
             }
             let pref_len = if let Some(pi) = obj.get("prefixItems").and_then(Value::as_array) {
                 for (item, sub) in arr.iter().zip(pi.iter()) {
-                    if !validate_literal_against_schema(root, sub, item, lim, depth + 1)? {
+                    if !validate_literal_against_schema(ctx, sub, item, depth + 1, memo, pat_cache)?
+                    {
                         return Ok(false);
                     }
                 }
@@ -709,7 +772,14 @@ fn literal_matches_siblings(
             };
             if let Some(items_sub) = obj.get("items") {
                 for item in arr.iter().skip(pref_len) {
-                    if !validate_literal_against_schema(root, items_sub, item, lim, depth + 1)? {
+                    if !validate_literal_against_schema(
+                        ctx,
+                        items_sub,
+                        item,
+                        depth + 1,
+                        memo,
+                        pat_cache,
+                    )? {
                         return Ok(false);
                     }
                 }
@@ -728,11 +798,18 @@ fn literal_matches_siblings(
             let props = obj.get("properties").and_then(Value::as_object);
             for (k, v) in map {
                 if let Some(sub) = props.and_then(|p| p.get(k)) {
-                    if !validate_literal_against_schema(root, sub, v, lim, depth + 1)? {
+                    if !validate_literal_against_schema(ctx, sub, v, depth + 1, memo, pat_cache)? {
                         return Ok(false);
                     }
                 } else if let Some(add_sub) = obj.get("additionalProperties") {
-                    if !validate_literal_against_schema(root, add_sub, v, lim, depth + 1)? {
+                    if !validate_literal_against_schema(
+                        ctx,
+                        add_sub,
+                        v,
+                        depth + 1,
+                        memo,
+                        pat_cache,
+                    )? {
                         return Ok(false);
                     }
                 }
@@ -744,18 +821,27 @@ fn literal_matches_siblings(
 }
 
 fn validate_literal_against_schema(
-    root: &Value,
+    ctx: &mut SchemaCtx<'_>,
     schema: &Value,
     val: &Value,
-    lim: CompileLimits,
     depth: usize,
+    memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    pat_cache: &mut std::collections::HashMap<String, ByteDfa>,
 ) -> Result<bool, CompileError> {
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || depth >= ctx.lim.max_stack_depth as usize {
         return Err(CompileError::StackDepthLimitExceeded {
-            limit: lim.max_stack_depth,
+            limit: ctx.lim.max_stack_depth,
         });
     }
-    match schema {
+    ctx.charge_ir(1)?;
+    let key = (
+        schema as *const Value as usize,
+        val as *const Value as usize,
+    );
+    if let Some(&cached) = memo.get(&key) {
+        return Ok(cached);
+    }
+    let res = match schema {
         Value::Bool(b) => Ok(*b),
         Value::Object(obj) => {
             validate_object_keywords(obj)?;
@@ -763,85 +849,110 @@ fn validate_literal_against_schema(
                 let ref_str = ref_val.as_str().ok_or_else(|| {
                     CompileError::InvalidJsonSchema("'$ref' must be a string".into())
                 })?;
-                let target = resolve_json_pointer(root, ref_str)?;
-                return validate_literal_against_schema(root, target, val, lim, depth + 1);
+                let target = resolve_json_pointer(ctx.root_doc, ref_str)?;
+                validate_literal_against_schema(ctx, target, val, depth + 1, memo, pat_cache)
+            } else {
+                validate_literal_against_obj(ctx, obj, val, depth, memo, pat_cache)
             }
-            let eff_types = TypeMask::parse_opt(obj)?;
-            if let Some(mask) = eff_types {
-                if !mask.matches_value(val)? {
-                    return Ok(false);
-                }
-            }
-            if let Some(cv) = obj.get("const") {
-                if !json_value_equal(val, cv) {
-                    return Ok(false);
-                }
-            }
-            if let Some(ev) = obj.get("enum") {
-                let arr = ev.as_array().ok_or_else(|| {
-                    CompileError::InvalidJsonSchema("enum must be an array".into())
-                })?;
-                if !arr.iter().any(|c| json_value_equal(val, c)) {
-                    return Ok(false);
-                }
-            }
-            if let Some(ao) = obj.get("anyOf") {
-                let arr = ao.as_array().ok_or_else(|| {
-                    CompileError::InvalidJsonSchema("anyOf must be an array".into())
-                })?;
-                let mut any = false;
-                for sub in arr {
-                    if validate_literal_against_schema(root, sub, val, lim, depth + 1)? {
-                        any = true;
-                        break;
-                    }
-                }
-                if !any {
-                    return Ok(false);
-                }
-            }
-            if let Some(oo) = obj.get("oneOf") {
-                let arr = oo.as_array().ok_or_else(|| {
-                    CompileError::InvalidJsonSchema("oneOf must be an array".into())
-                })?;
-                let mut hits = 0usize;
-                for sub in arr {
-                    if validate_literal_against_schema(root, sub, val, lim, depth + 1)? {
-                        hits += 1;
-                    }
-                }
-                if hits != 1 {
-                    return Ok(false);
-                }
-            }
-            let nc = NumericConstraints::parse_from_obj(obj)?;
-            let min_l = read_opt_u32(obj, "minLength")?;
-            let max_l = read_opt_u32(obj, "maxLength")?;
-            let pat_dfa = match read_opt_pattern(obj)? {
-                Some(p) => Some(ByteDfa::compile_json_pattern(p, lim)?),
-                None => None,
-            };
-            let min_items = read_opt_u32(obj, "minItems")?;
-            let max_items = read_opt_u32(obj, "maxItems")?;
-            literal_matches_siblings(
-                root,
-                obj,
-                val,
-                eff_types,
-                &nc,
-                min_l,
-                max_l,
-                pat_dfa.as_ref(),
-                min_items,
-                max_items,
-                lim,
-                depth,
-            )
         }
         _ => Err(CompileError::InvalidJsonSchema(
             "schema must be boolean or JSON object".into(),
         )),
+    }?;
+    memo.insert(key, res);
+    Ok(res)
+}
+
+fn validate_literal_against_obj(
+    ctx: &mut SchemaCtx<'_>,
+    obj: &Map<String, Value>,
+    val: &Value,
+    depth: usize,
+    memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    pat_cache: &mut std::collections::HashMap<String, ByteDfa>,
+) -> Result<bool, CompileError> {
+    let eff_types = TypeMask::parse_opt(obj)?;
+    if let Some(mask) = eff_types {
+        if !mask.matches_value(val)? {
+            return Ok(false);
+        }
     }
+    if let Some(cv) = obj.get("const") {
+        if !json_value_equal(val, cv) {
+            return Ok(false);
+        }
+    }
+    if let Some(ev) = obj.get("enum") {
+        let arr = ev
+            .as_array()
+            .ok_or_else(|| CompileError::InvalidJsonSchema("enum must be an array".into()))?;
+        if !arr.iter().any(|c| json_value_equal(val, c)) {
+            return Ok(false);
+        }
+    }
+    if let Some(ao) = obj.get("anyOf") {
+        let arr = ao
+            .as_array()
+            .ok_or_else(|| CompileError::InvalidJsonSchema("anyOf must be an array".into()))?;
+        let mut any = false;
+        for sub in arr {
+            if validate_literal_against_schema(ctx, sub, val, depth + 1, memo, pat_cache)? {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return Ok(false);
+        }
+    }
+    if let Some(oo) = obj.get("oneOf") {
+        let arr = oo
+            .as_array()
+            .ok_or_else(|| CompileError::InvalidJsonSchema("oneOf must be an array".into()))?;
+        let mut hits = 0usize;
+        for sub in arr {
+            if validate_literal_against_schema(ctx, sub, val, depth + 1, memo, pat_cache)? {
+                hits += 1;
+                if hits > 1 {
+                    return Ok(false);
+                }
+            }
+        }
+        if hits != 1 {
+            return Ok(false);
+        }
+    }
+    let nc = NumericConstraints::parse_from_obj(obj)?;
+    let min_l = read_opt_u32(obj, "minLength")?;
+    let max_l = read_opt_u32(obj, "maxLength")?;
+    let pat_dfa = match read_opt_pattern(obj)? {
+        Some(p) => {
+            if !pat_cache.contains_key(p) {
+                let compiled = ByteDfa::compile_json_pattern(p, ctx.lim)?;
+                ctx.charge_dfa(compiled.num_states())?;
+                pat_cache.insert(p.to_string(), compiled);
+            }
+            pat_cache.get(p).cloned()
+        }
+        None => None,
+    };
+    let min_items = read_opt_u32(obj, "minItems")?;
+    let max_items = read_opt_u32(obj, "maxItems")?;
+    literal_matches_siblings(
+        ctx,
+        obj,
+        val,
+        eff_types,
+        &nc,
+        min_l,
+        max_l,
+        pat_dfa.as_ref(),
+        min_items,
+        max_items,
+        depth,
+        memo,
+        pat_cache,
+    )
 }
 
 fn lower_typed(
