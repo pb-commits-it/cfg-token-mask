@@ -1,0 +1,41 @@
+[package]
+name = "cfg-mask-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pushdown JSON-Schema and EBNF token-mask compiler over byte-level BPE vocabularies"
+
+[dependencies]
+sha2.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[test]]
+name = "utf8_split_tokens"
+path = "../../tests/utf8_split_tokens.rs"
+
+[[test]]
+name = "ebnf_recursive"
+path = "../../tests/ebnf_recursive.rs"
+
+[[test]]
+name = "json_schema_suite"
+path = "../../tests/json_schema_suite.rs"
+
+[[test]]
+name = "proptest_fuzz"
+path = "../../tests/proptest_fuzz.rs"
+
+[[test]]
+name = "repo_hygiene"
+path = "../../tests/repo_hygiene.rs"
+
+[[bench]]
+name = "step_latency"
+path = "../../benches/step_latency.rs"
+harness = false

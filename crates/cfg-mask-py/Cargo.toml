@@ -1,0 +1,16 @@
+[package]
+name = "cfg-mask-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-copy Python buffer-protocol bindings for cfg-token-mask"
+
+[lib]
+name = "cfg_token_mask"
+crate-type = ["cdylib"]
+
+[dependencies]
+cfg-mask-core = { path = "../cfg-mask-core" }
+pyo3.workspace = true

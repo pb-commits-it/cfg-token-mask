@@ -1,0 +1,16 @@
+[package]
+name = "cfg-mask-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI compiler, conformance verifier, and benchmark runner for cfg-token-mask"
+
+[[bin]]
+name = "cfg-token-mask"
+path = "src/main.rs"
+
+[dependencies]
+cfg-mask-core = { path = "../cfg-mask-core" }
+serde_json.workspace = true

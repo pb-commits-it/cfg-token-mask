@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 640" role="img" aria-labelledby="plate-title plate-desc">
+  <title id="plate-title">cfg-token-mask architecture and measured CPU step latency</title>
+  <desc id="plate-desc">Pushdown JSON-Schema and EBNF token-mask pipeline and measured CPU step latency across 32K, 128K, and 256K BPE vocabularies on AMD Ryzen 7 9700X, showing 5.23 microseconds p50 full logit masking at 128K versus the 35 microsecond target and 53.85 microsecond NumPy where baseline.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#1F3FA8"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="640" fill="#EDEBE6"/>
+  <rect x="20" y="20" width="1040" height="600" fill="none" stroke="#1B1B22" stroke-width="1.25"/>
+
+  <!-- Header & Title Block -->
+  <line x1="20" y1="78" x2="1060" y2="78" stroke="#1B1B22" stroke-width="1"/>
+  <line x1="740" y1="20" x2="740" y2="78" stroke="#1B1B22" stroke-width="1"/>
+  <text x="38" y="50" fill="#1B1B22" font-family="'Instrument Serif', Georgia, serif" font-size="26">cfg-token-mask — Pushdown BPE Token-Mask Compiler</text>
+  <text x="38" y="68" fill="#4A4A55" font-family="'Inter Tight', Inter, sans-serif" font-size="12">Deterministic UTF-8 byte automata, pre-indexed [u64] validity bitsets, and zero-copy f32 logit masking</text>
+  <text x="756" y="44" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">PROJECT: CFG-TOKEN-MASK · REV 0.1.0</text>
+  <text x="756" y="64" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="11">CPU: RYZEN 7 9700X · DRAWN P.E.B.</text>
+
+  <!-- Section 1: Pipeline Diagram -->
+  <text x="38" y="104" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600" letter-spacing="0.06em">01 / COMPILE &amp; DECODE PIPELINE</text>
+
+  <!-- Stage 1 -->
+  <rect x="38" y="118" width="228" height="94" fill="#F6F4F0" stroke="#1B1B22" stroke-width="1"/>
+  <text x="50" y="139" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">1. GRAMMAR LOWERING</text>
+  <text x="50" y="158" fill="#1B1B22" font-family="'Inter Tight', Inter, sans-serif" font-size="13" font-weight="600">JSON Schema 2020-12 &amp; EBNF</text>
+  <text x="50" y="177" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">$defs/$ref · anyOf · pattern</text>
+  <text x="50" y="194" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">Bounded DFA (0 ReDoS)</text>
+
+  <line x1="266" y1="165" x2="292" y2="165" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Stage 2 -->
+  <rect x="296" y="118" width="228" height="94" fill="#F6F4F0" stroke="#1B1B22" stroke-width="1"/>
+  <text x="308" y="139" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">2. 64B BYTE RADIX TRIE</text>
+  <text x="308" y="158" fill="#1B1B22" font-family="'Inter Tight', Inter, sans-serif" font-size="13" font-weight="600">VocabIndex (0..V BPE Bytes)</text>
+  <text x="308" y="177" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">#[repr(C, align(64))] nodes</text>
+  <text x="308" y="194" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">RFC 3629 split-UTF8 carry</text>
+
+  <line x1="524" y1="165" x2="550" y2="165" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Stage 3 -->
+  <rect x="554" y="118" width="234" height="94" fill="#F6F4F0" stroke="#1F3FA8" stroke-width="1.5"/>
+  <text x="566" y="139" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">3. PUSHDOWN BITSET CACHE</text>
+  <text x="566" y="158" fill="#1B1B22" font-family="'Inter Tight', Inter, sans-serif" font-size="13" font-weight="600">CTMK\x01 + [u64; V/64] L1</text>
+  <text x="566" y="177" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">16 KiB @ 128K (vs 128 KiB bool)</text>
+  <text x="566" y="194" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">Suffix-grouped mid-token pops</text>
+
+  <line x1="788" y1="165" x2="814" y2="165" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Stage 4 -->
+  <rect x="818" y="118" width="224" height="94" fill="#F6F4F0" stroke="#1B1B22" stroke-width="1"/>
+  <text x="830" y="139" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">4. IN-PLACE LOGIT MASK</text>
+  <text x="830" y="158" fill="#1B1B22" font-family="'Inter Tight', Inter, sans-serif" font-size="13" font-weight="600">PyO3 Py_buffer / &amp;mut [f32]</text>
+  <text x="830" y="177" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">Word-skipping -inf fill</text>
+  <text x="830" y="194" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">0 heap allocs · 0 torch deps</text>
+
+  <line x1="20" y1="230" x2="1060" y2="230" stroke="#C8C4BC" stroke-width="1"/>
+
+  <!-- Section 2: Hero Benchmark Chart (0..70 us linear scale: x = 340 + us * 9.0, width 630px -> 70 us) -->
+  <text x="38" y="256" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600" letter-spacing="0.06em">02 / MEASURED PER-STEP CPU LATENCY (µs, AXIS STARTS AT ZERO, LOWER IS FASTER)</text>
+  <text x="38" y="274" fill="#4A4A55" font-family="'Inter Tight', Inter, sans-serif" font-size="12">Solid bar = p50 median; horizontal tick = p95 spread across 10,000 random masked decode steps (seed 42, 0 invalid JSON)</text>
+
+  <!-- Vertical Gridlines: 0, 10, 20, 30, 35 (target), 40, 50, 60, 70 us (x = 340 + u * 9) -->
+  <g stroke="#D5D1C8" stroke-width="1">
+    <line x1="340" y1="292" x2="340" y2="554"/>
+    <line x1="430" y1="292" x2="430" y2="554"/>
+    <line x1="520" y1="292" x2="520" y2="554"/>
+    <line x1="610" y1="292" x2="610" y2="554"/>
+    <line x1="700" y1="292" x2="700" y2="554"/>
+    <line x1="790" y1="292" x2="790" y2="554"/>
+    <line x1="880" y1="292" x2="880" y2="554"/>
+    <line x1="970" y1="292" x2="970" y2="554"/>
+  </g>
+
+  <!-- 35 us Target Budget Line (x = 340 + 35 * 9 = 655) -->
+  <line x1="655" y1="286" x2="655" y2="558" stroke="#D8432A" stroke-width="1.75" stroke-dasharray="5,4"/>
+  <text x="661" y="299" fill="#D8432A" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">35.0 µs TARGET BUDGET</text>
+
+  <!-- Row 1: 32K write_valid_bitmask: p50=0.58us (5.2px), p95=2.01us (358.1) -->
+  <text x="328" y="324" text-anchor="end" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11.5">32K · write_valid_bitmask</text>
+  <rect x="340" y="311" width="5.5" height="18" fill="#1F3FA8"/>
+  <line x1="345.5" y1="320" x2="358.1" y2="320" stroke="#1B1B22" stroke-width="1.25"/>
+  <line x1="358.1" y1="315" x2="358.1" y2="325" stroke="#1B1B22" stroke-width="1.25"/>
+  <text x="366" y="324" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">0.58 µs p50 <tspan fill="#4A4A55" font-weight="400">(2.01 µs p95)</tspan></text>
+
+  <!-- Row 2: 32K apply_logit_mask_f32: p50=1.34us (12.1px), p95=13.04us (457.4) -->
+  <text x="328" y="360" text-anchor="end" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11.5">32K · apply_logit_mask_f32</text>
+  <rect x="340" y="347" width="12.1" height="18" fill="#1F3FA8"/>
+  <line x1="352.1" y1="356" x2="457.4" y2="356" stroke="#1B1B22" stroke-width="1.25"/>
+  <line x1="457.4" y1="351" x2="457.4" y2="361" stroke="#1B1B22" stroke-width="1.25"/>
+  <text x="465" y="360" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">1.34 µs p50 <tspan fill="#4A4A55" font-weight="400">(13.04 µs p95)</tspan></text>
+
+  <!-- Row 3: 128K write_valid_bitmask: p50=1.57us (14.1px), p95=4.58us (381.2) -->
+  <text x="328" y="396" text-anchor="end" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11.5" font-weight="600">128K · write_valid_bitmask</text>
+  <rect x="340" y="383" width="14.1" height="18" fill="#1F3FA8"/>
+  <line x1="354.1" y1="392" x2="381.2" y2="392" stroke="#1B1B22" stroke-width="1.25"/>
+  <line x1="381.2" y1="387" x2="381.2" y2="397" stroke="#1B1B22" stroke-width="1.25"/>
+  <text x="389" y="396" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">1.57 µs p50 · 22.3x under budget <tspan fill="#4A4A55" font-weight="400">(4.58 µs p95)</tspan></text>
+
+  <!-- Row 4: 128K apply_logit_mask_f32: p50=5.23us (47.1px), p95=57.11us (854.0) -->
+  <text x="328" y="432" text-anchor="end" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11.5" font-weight="600">128K · apply_logit_mask_f32</text>
+  <rect x="340" y="419" width="47.1" height="18" fill="#1F3FA8"/>
+  <line x1="387.1" y1="428" x2="854.0" y2="428" stroke="#1B1B22" stroke-width="1.25"/>
+  <line x1="854.0" y1="423" x2="854.0" y2="433" stroke="#1B1B22" stroke-width="1.25"/>
+  <text x="862" y="432" fill="#1F3FA8" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">5.23 µs p50 <tspan fill="#4A4A55" font-weight="400">(57.11 µs p95)</tspan></text>
+
+  <!-- Row 5: 128K PyO3 mask_logits_inplace: p50=5.76us (51.8px), p95=17.04us (493.4) -->
+  <text x="328" y="468" text-anchor="end" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11.5">128K · PyO3 mask_logits_inplace</text>
+  <rect x="340" y="455" width="51.8" height="18" fill="#1F3FA8"/>
+  <line x1="391.8" y1="464" x2="493.4" y2="464" stroke="#1B1B22" stroke-width="1.25"/>
+  <line x1="493.4" y1="459" x2="493.4" y2="469" stroke="#1B1B22" stroke-width="1.25"/>
+  <text x="501" y="468" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">5.76 µs p50 <tspan fill="#4A4A55" font-weight="400">(17.04 µs p95, n=2,000)</tspan></text>
+
+  <!-- Row 6: 256K apply_logit_mask_f32: p50=11.44us (103.0px), write_bitmask=2.10us -->
+  <text x="328" y="504" text-anchor="end" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11.5">256K · apply_logit_mask_f32</text>
+  <rect x="340" y="491" width="103.0" height="18" fill="#1F3FA8"/>
+  <text x="451" y="504" fill="#1B1B22" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">11.44 µs p50 <tspan fill="#4A4A55" font-weight="400">(122.21 µs p95 · bitmask: 2.10 µs p50 / 6.03 µs p95)</tspan></text>
+
+  <!-- Row 7: Baseline 128K NumPy np.where (53.85 us * 9 = 484.65px -> x=824.7) -->
+  <text x="328" y="540" text-anchor="end" fill="#D8432A" font-family="'IBM Plex Mono', monospace" font-size="11.5" font-weight="600">128K · NumPy np.where baseline</text>
+  <rect x="340" y="527" width="484.7" height="18" fill="#D8432A" fill-opacity="0.88"/>
+  <text x="833" y="540" fill="#D8432A" font-family="'IBM Plex Mono', monospace" font-size="11" font-weight="600">53.85 µs p50 (no grammar)</text>
+
+  <!-- X-Axis Ticks -->
+  <line x1="340" y1="554" x2="970" y2="554" stroke="#1B1B22" stroke-width="1"/>
+  <g fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5" text-anchor="middle">
+    <text x="340" y="571">0 µs</text>
+    <text x="430" y="571">10 µs</text>
+    <text x="520" y="571">20 µs</text>
+    <text x="610" y="571">30 µs</text>
+    <text x="700" y="571">40 µs</text>
+    <text x="790" y="571">50 µs</text>
+    <text x="880" y="571">60 µs</text>
+    <text x="970" y="571">70 µs</text>
+  </g>
+
+  <!-- Footer Metadata Caption -->
+  <line x1="20" y1="584" x2="1060" y2="584" stroke="#C8C4BC" stroke-width="1"/>
+  <text x="38" y="606" fill="#4A4A55" font-family="'IBM Plex Mono', monospace" font-size="10.5">n=10,000 steps/vocab (seed 42) · 50,000/50,000 valid JSON 128K walks · CTMK\x01 warm load 56.8 ms · GPU decode: not measured</text>
+</svg>

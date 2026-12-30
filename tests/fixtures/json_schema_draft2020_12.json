@@ -1,0 +1,106 @@
+[
+  {
+    "description": "Draft 2020-12 object properties, required, and additionalProperties: false",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name"],
+      "additionalProperties": false
+    },
+    "tests": [
+      { "description": "canonical order with optional", "data": "{\"id\": 42, \"name\": \"ada\", \"active\": true}", "valid": true },
+      { "description": "reversed key order without optional", "data": "{ \"name\" : \"grace\" , \"id\" : 0 }", "valid": true },
+      { "description": "emoji within maxLength", "data": "{\"id\": -7, \"name\": \"🦀漢\"}", "valid": true },
+      { "description": "missing required name", "data": "{\"id\": 42}", "valid": false },
+      { "description": "empty name violates minLength", "data": "{\"id\": 42, \"name\": \"\"}", "valid": false },
+      { "description": "extra property forbidden", "data": "{\"id\": 1, \"name\": \"a\", \"extra\": null}", "valid": false },
+      { "description": "duplicate key forbidden", "data": "{\"id\": 1, \"id\": 2, \"name\": \"a\"}", "valid": false },
+      { "description": "wrong type for id", "data": "{\"id\": \"1\", \"name\": \"a\"}", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 pattern anchoring vs substring ECMA-262 semantics",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "tag": { "type": "string", "pattern": "prod-[0-9]+" }
+      },
+      "required": ["date", "tag"],
+      "additionalProperties": false
+    },
+    "tests": [
+      { "description": "anchored date and unanchored substring tag", "data": "{\"date\":\"2026-12-23\",\"tag\":\"us-east-prod-99-blue\"}", "valid": true },
+      { "description": "anchored date rejects extra prefix", "data": "{\"date\":\"x2026-12-23\",\"tag\":\"prod-1\"}", "valid": false },
+      { "description": "pattern mismatch on tag", "data": "{\"date\":\"2026-12-23\",\"tag\":\"prod-\"}", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 prefixItems, items, minItems, and maxItems",
+    "schema": {
+      "type": "array",
+      "prefixItems": [{ "type": "string" }, { "type": "integer" }],
+      "items": { "type": "boolean" },
+      "minItems": 2,
+      "maxItems": 4
+    },
+    "tests": [
+      { "description": "exact prefixItems length", "data": "[\"op\", 10]", "valid": true },
+      { "description": "with boolean tail items", "data": "[\"op\", 10, true, false]", "valid": true },
+      { "description": "fewer than minItems", "data": "[\"op\"]", "valid": false },
+      { "description": "exceeds maxItems", "data": "[\"op\", 10, true, false, true]", "valid": false },
+      { "description": "wrong tail item type", "data": "[\"op\", 10, 99]", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 anyOf discriminated union with shared prefix",
+    "schema": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": { "kind": { "const": "ok" }, "code": { "enum": [200, 201] } },
+          "required": ["kind", "code"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "kind": { "const": "err" }, "msg": { "type": "string" } },
+          "required": ["kind", "msg"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "tests": [
+      { "description": "first branch", "data": "{\"kind\": \"ok\", \"code\": 201}", "valid": true },
+      { "description": "second branch", "data": "{\"kind\": \"err\", \"msg\": \"timeout\"}", "valid": true },
+      { "description": "cross-branch mix rejected", "data": "{\"kind\": \"ok\", \"msg\": \"timeout\"}", "valid": false },
+      { "description": "enum mismatch rejected", "data": "{\"kind\": \"ok\", \"code\": 500}", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 recursive $defs and $ref linked list",
+    "schema": {
+      "$defs": {
+        "Node": {
+          "type": "object",
+          "properties": {
+            "val": { "type": "integer" },
+            "next": { "anyOf": [{ "$ref": "#/$defs/Node" }, { "type": "null" }] }
+          },
+          "required": ["val", "next"],
+          "additionalProperties": false
+        }
+      },
+      "$ref": "#/$defs/Node"
+    },
+    "tests": [
+      { "description": "single node", "data": "{\"val\": 1, \"next\": null}", "valid": true },
+      { "description": "nested three nodes", "data": "{\"val\": 1, \"next\": {\"val\": 2, \"next\": {\"val\": 3, \"next\": null}}}", "valid": true },
+      { "description": "unterminated missing next", "data": "{\"val\": 1, \"next\": {\"val\": 2}}", "valid": false }
+    ]
+  }
+]

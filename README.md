@@ -1,0 +1,125 @@
+# cfg-token-mask
+
+Pushdown JSON-Schema (Draft 2020-12) and EBNF token-mask compiler over byte-level BPE vocabularies in Rust and Python (`PyO3` `abi3-py310`), delivering **5.23 µs p50** in-place `f32` logit masking at `V = 128,000` on CPU with zero C++, LLVM, or `torch` build dependencies.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/cfg-token-mask-plate-dark.svg">
+  <img alt="cfg-token-mask compile and decode pipeline and measured CPU step latency across 32K, 128K, and 256K BPE vocabularies" src="assets/cfg-token-mask-plate.svg" width="100%">
+</picture>
+
+## Why This Exists
+
+Constrained decoding keeps structured LLM outputs (`JSON Schema`, `EBNF` DSLs) syntactically and semantically valid by masking disallowed token logits to `-inf` before sampling. Staying off the GPU decode critical path requires keeping total host CPU work under **35 µs per step** at `V = 128,000` (`512 KiB` of `float32` logits).
+
+Three engineering bottlenecks break straightforward implementations:
+
+1. **Out-of-place mask application blows the budget before touching a grammar:** On an `AMD Ryzen 7 9700X`, evaluating `np.where(mask, logits, -np.inf)` over `128,000` `float32` logits (`128 KiB` `bool` mask + `512 KiB` output allocation) takes **53.85 µs p50** (`100.31 µs` p99, `n = 500` unloaded) and **104.35 µs p50** under concurrent load—already `1.5x–3.0x` over a `35 µs` step budget with zero grammar logic.
+2. **Byte-level BPE tokens split UTF-8 codepoints and fuse grammar boundaries:** Real tokenizers (`ByteLevel` GPT/Llama/Qwen and SentencePiece `ByteFallback`) split 3-byte CJK and 4-byte emoji sequences across adjacent tokens (`[0xF0, 0x9F]` + `[0xA6, 0x80]`) while fusing structural punctuation (`{"id":`, `"},`, `]}`) into single tokens.
+3. **Untrusted schemas create severe DoS surfaces:** Pathological bounded regex quantifiers (`(a{1,500}){1,500}`), non-consuming `$ref`/`anyOf` DAGs, and `2^K` optional-property permutations can exhaust gigabytes of RAM or overflow the native call stack unless bounded at every lowering stage.
+
+## Architecture & What Did Not Work
+
+- **64-byte-aligned byte radix trie (`VocabIndex`):** Token byte strings (`<= 512 B` per token) are indexed into `#[repr(C, align(64))]` compressed radix nodes (`CacheAlignedTrieNode`, exact `64 B` size and alignment) annotated with RFC 3629 `Utf8Carry` state, while JSON-Schema and regex automata lower Unicode scalar ranges directly into non-surrogate RFC 3629 UTF-8 byte transitions (rejecting `0xC0..=0xC1` overlongs, `U+D800..=U+DFFF` surrogates, and premature string closes mid-codepoint; explicit `\xNN` byte escapes in raw EBNF rules match raw bytes).
+- **L1-resident `[u64]` bitsets + suffix-grouped mid-token pops (`CompiledGrammar`):** Each deterministic pushdown state precomputes `ceil(V / 64)` `u64` words (`16,000 B` at `128K`, fitting inside a `48 KiB` L1d cache). Tokens consumed within the active rule frame resolve in `O(1)` bitset lookup; trie branches that pop the active frame mid-token are grouped by distinct byte suffix and intersected against caller return frames at decode time.
+- **Word-skipping branchless `f32` scan & zero-copy PEP 3118 `Py_buffer`:** `apply_logit_mask_f32` skips `u64::MAX` words (`0` stores), vector-fills `0` words (`64` `-inf` stores), and scans mixed words in 8-wide byte blocks directly inside the caller's writable C-contiguous `numpy.float32` or CPU `torch.Tensor` buffer (`0` heap copies, `0` `torch` link dependencies).
+- **What did not work during development:**
+  - *Full `2^K` key-order subsets on wide objects:* Tracking arbitrary key permutations via bitmask subsets (`2^K` states) passes the 23 Draft 2020-12 positive/negative conformance vectors (`tests/fixtures/json_schema_draft2020_12.json`) cleanly up to `K = 10` properties, but blows up past `K > 10` and duplicates inline pattern DFAs if sub-rules are not shared. `cfg-token-mask` uses shared `RuleRef` property sub-rules with exact arbitrary-order subsets for `K <= 10` and switches to `O(K)` declaration-order lowering for `K > 10`.
+  - *Unconditional stack-scratch bitmask copies:* Copying `16 KiB–32 KiB` bitmasks onto a stack buffer before `apply_logit_mask_f32` doubled L1 traffic on unambiguous states. Fast-pathing single-configuration states directly over the precomputed `[u64]` slice cut `128K` masking latency to `5.23 µs` p50.
+
+## Measured CPU Benchmarks
+
+Recorded on a single `AMD Ryzen 7 9700X 8-Core Processor` (Linux x86_64, `rustc 1.100.1 --release`, `Python 3.12.3`, `NumPy 2.5.5`). End-to-end GPU decode throughput (`benchmarks/optional_gpu_decode.py`) is **not measured** on this host (no GPU required for local verification).
+
+| Operation | Vocab (`V`) | p50 (`µs`) | p95 (`µs`) | p99 (`µs`) | Conformance / Notes |
+|---|---:|---:|---:|---:|---|
+| `MaskState::write_valid_bitmask` | `32,000` | `0.58` | `2.01` | `3.26` | `10,000` steps (`seed=42`), `0` invalid JSON |
+| `MaskState::apply_logit_mask_f32` | `32,000` | `1.34` | `13.04` | `17.93` | In-place `128 KiB` `f32` scan |
+| **`MaskState::write_valid_bitmask`** | **`128,000`** | **`1.57`** | **`4.58`** | **`7.16`** | **`22.3x` under `35 µs` target (`16 KiB` `[u64]`)** |
+| **`MaskState::apply_logit_mask_f32`** | **`128,000`** | **`5.23`** | **`57.11`** | **`74.57`** | **`6.7x` under `35 µs` p50 target (`512 KiB` `f32`)** |
+| `PyO3 Matcher.mask_logits_inplace` | `128,000` | `5.76` | `17.04` | `56.01` | Zero-copy `Py_buffer` (`n = 2,000` iterations) |
+| `MaskState::write_valid_bitmask` | `256,000` | `2.10` | `6.03` | `10.63` | `32 KiB` packed `[u64]` bitset |
+| `MaskState::apply_logit_mask_f32` | `256,000` | `11.44` | `122.21` | `154.43` | In-place `1 MiB` `f32` scan |
+| Baseline: `numpy.where(mask, logits, -inf)` | `128,000` | `53.85` | — | `100.31` | Out-of-place (`n = 500` unloaded; `104.35 µs` p50 paired) |
+| Optional GPU decode (`optional_gpu_decode.py`) | `128,000` | not measured | not measured | not measured | Optional `12 GB` CUDA harness (`--dry-run-cpu` in local `scripts/verify.sh`) |
+
+Additional verified metrics:
+
+- **Random walk soundness:** `50,000 / 50,000` seeded random constrained logit walks over a `128,000`-token synthetic BPE vocabulary (including split multi-byte UTF-8 and recursive `$defs`/`$ref` + `anyOf` + `pattern`) parsed via `serde_json` and validated against the source JSON Schema (`0` invalid emissions, `0` dead-ends).
+- **Criterion microbenchmarks (`cargo bench --bench step_latency`):** `write_valid_bitmask` median `0.061 µs` (`32K`), `1.167 µs` (`128K`), `0.426 µs` (`256K`); `apply_logit_mask_f32` median `6.297 µs` (`128K`); `CTMK\x01` cache load + full invariant validation `56.8 ms` (`128K`).
+
+### Reproduce Locally
+
+`./scripts/verify.sh` runs the complete offline Rust + PyO3 verification suite locally (formatting, clippy `-D warnings`, release tests including 50,000 128K BPE walks and `proptest`, benchmark smoke test, CLI Draft 2020-12 conformance, `maturin develop --release --locked`, `pytest`, and CPU dry-run decode). Pass `SKIP_PYTHON=1 ./scripts/verify.sh` for Rust-only checks, or `RUN_SECURITY_CHECKS=1 ./scripts/verify.sh` to add local offline `gitleaks` and `cargo-audit` scans.
+
+```bash
+./scripts/verify.sh
+cargo run --release --locked -p cfg-mask-cli -- bench --synthetic-vocab 128000 --steps 10000 --seed 42 --json
+cargo bench --bench step_latency
+```
+
+## Quickstart
+
+### Python (`cfg_token_mask` Zero-Copy Buffer Protocol)
+
+```bash
+maturin develop --release -m crates/cfg-mask-py/Cargo.toml
+```
+
+```python
+import numpy as np
+import cfg_token_mask
+
+vocab = cfg_token_mask.VocabIndex.from_hf_tokenizer_json(open("tokenizer.json", "rb").read())
+grammar = cfg_token_mask.CompiledGrammar.from_json_schema(
+    '{"type":"object","properties":{"id":{"type":"integer"},"ok":{"type":"boolean"}},'
+    '"required":["id","ok"],"additionalProperties":false}',
+    vocab,
+)
+matcher = grammar.new_matcher()
+
+logits = np.zeros(vocab.vocab_size, dtype=np.float32)
+matcher.mask_logits_inplace(logits)  # Zero-copy PEP 3118 in-place -inf mask (also accepts CPU torch.float32.numpy())
+next_token = int(np.argmax(logits))
+reached_eos = matcher.advance_token(next_token)
+```
+
+### Rust (`cfg-mask-core`)
+
+```rust
+use cfg_mask_core::{CompileLimits, CompiledGrammar, VocabIndex};
+
+let vocab = VocabIndex::synthetic_bpe(128_000)?;
+let grammar = CompiledGrammar::compile_ebnf(
+    r#"expr ::= term (("+" | "-") term)* ; term ::= [0-9]+ | "(" expr ")" ;"#,
+    &vocab,
+    CompileLimits::default(),
+)?;
+let mut state = grammar.new_state();
+let mut logits = vec![0.0f32; vocab.vocab_size()];
+state.apply_logit_mask_f32(&mut logits);
+```
+
+### CLI (`cfg-token-mask`)
+
+```bash
+cfg-token-mask compile --vocab tokenizer.json --schema schema.json -o schema.ctmk
+cfg-token-mask trace   --vocab tokenizer.json --cache schema.ctmk --input payload.json
+cfg-token-mask conformance --suite tests/fixtures/json_schema_draft2020_12.json
+```
+
+Exit codes: `0` success, `1` conformance or token-step rejection, `2` invalid grammar or resource limit exceeded.
+
+## Supported Grammar Surface, Security Bounds & Limits
+
+- **JSON Schema Draft 2020-12 (fail-closed keyword validation):** `type` (single or union array), `const`, `enum`, `properties`, `required`, `additionalProperties` (`bool` or subschema, with full RFC 8259 `\uXXXX` and surrogate-pair key-escape equivalence so escaped keys cannot bypass property schemas), `items`, `prefixItems`, `minItems`, `maxItems`, `minLength`, `maxLength`, ECMA-262 `pattern`, `anyOf` / `oneOf` (evaluated as union `anyOf`), and local JSON Pointer `$defs` / `$ref` (including guarded cyclic `$ref`). Unsupported validation keywords (`allOf`, `not`, `minimum`/`maximum`, `uniqueItems`, `patternProperties`, `format`, `if`/`then`/`else`) return `Err(CompileError::InvalidJsonSchema)` rather than silently widening the grammar. Constrained strings (`pattern`/`minLength`/`maxLength`) emit unescaped UTF-8 or short `\"`/`\\`/`\n` escapes; numeric and whitespace terminals bound integer significands to 18 digits, fractions to 12 digits, and inter-token whitespace runs to 8 characters.
+- **Object key ordering policy:** Objects with `<= 10` properties allow arbitrary key order via exact subset bitmasks (`0` duplicate keys); objects with `> 10` properties emit keys in canonical declaration order (`O(K)` states) bounded by a `262,144`-unit IR branch budget (~320 consecutive optional properties).
+- **Untrusted input & cache hardening (`CompileLimits`):**
+  - `max_schema_bytes`: `1,048,576` (`1 MiB` default; `16 MiB` Python ceiling).
+  - `max_dfa_states`: `65,536` default (`262,144` hard ceiling), bounding NFA states, cumulative DFA subset memory, and regex/EBNF/`$ref` nesting depth (`<= 128`).
+  - `max_stack_depth`: `512` default (`2,048` hard ceiling), enforced dead-end-free via Dijkstra `O((N + E) log N)` `min_stack_need` analysis.
+  - Active pushdown configurations cap at `256` (`4,096` call-step work budget/byte), failing closed with `CompileError::AmbiguityLimitExceeded` or `StepError::ConfigLimitExceeded` rather than silently dropping valid parses.
+  - `CTMK\x01` cache deserialization verifies magic/version/endianness, Castagnoli `crc32c` corruption checks, cryptographic `SHA-256` re-derivation of the embedded token table against `expected_vocab_sha` (plus optional `expected_grammar_sha` staleness check via `from_cache_bytes_verified`), zeroed trailing bitset bits, call-graph acyclicity, and exact `min_stack_need` invariants. (`CRC-32C` and header hashes detect accidental corruption or stale caches, not adversarial forgery; only an external MAC/signature or recompiling from source authenticates untrusted cache bytes.)
+
+## License
+
+MIT — Copyright (c) 2026 Paul E. Bergeron. See [`LICENSE`](LICENSE).

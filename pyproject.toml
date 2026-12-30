@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cfg-token-mask"
+version = "0.1.0"
+description = "Sub-35us pushdown JSON-Schema and EBNF token-mask compiler"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[tool.maturin]
+manifest-path = "crates/cfg-mask-py/Cargo.toml"
+module-name = "cfg_token_mask"
+strip = true
