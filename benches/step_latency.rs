@@ -1,6 +1,8 @@
 //! Criterion CPU benchmark across 32K, 128K, and 256K BPE vocabularies.
 
-use cfg_mask_core::{CompileLimits, CompiledGrammar, SpeculativeNode, SpeculativeTree, VocabIndex};
+use cfg_mask_core::{
+    CompileLimits, CompiledArtifact, CompiledGrammar, SpeculativeNode, SpeculativeTree, VocabIndex,
+};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use std::time::Duration;
 
@@ -187,6 +189,51 @@ fn bench_step_latency(c: &mut Criterion) {
         });
     });
     cache_grp.finish();
+
+    let mut cfgm_grp = c.benchmark_group("cfgm_cold_start");
+    cfgm_grp.warm_up_time(Duration::from_millis(300));
+    cfgm_grp.measurement_time(Duration::from_secs(1));
+    cfgm_grp.sample_size(30);
+    for &vocab_size in &[32_000usize, 128_000, 256_000] {
+        let vocab = VocabIndex::synthetic_bpe(vocab_size).expect("synthetic vocab");
+        let g = CompiledGrammar::compile_json_schema(BENCH_SCHEMA, &vocab, lim)
+            .expect("compile cfgm benchmark schema");
+        let cfgm_bytes = g.to_cfgm_bytes(&vocab).expect("serialize .cfgm");
+        let g_sha = g.grammar_sha256();
+        let v_sha = vocab.sha256();
+
+        cfgm_grp.bench_with_input(
+            BenchmarkId::new("from_cfgm_bytes_with_vocab", vocab_size),
+            &vocab_size,
+            |b, _| {
+                b.iter(|| {
+                    let loaded = CompiledGrammar::from_cfgm_bytes_with_vocab(
+                        black_box(&cfgm_bytes),
+                        &vocab,
+                        Some(g_sha),
+                    )
+                    .unwrap();
+                    black_box(loaded.num_pda_states())
+                });
+            },
+        );
+        cfgm_grp.bench_with_input(
+            BenchmarkId::new("from_cfgm_bytes_standalone", vocab_size),
+            &vocab_size,
+            |b, _| {
+                b.iter(|| {
+                    let art = CompiledArtifact::from_cfgm_bytes(
+                        black_box(&cfgm_bytes),
+                        Some(v_sha),
+                        Some(g_sha),
+                    )
+                    .unwrap();
+                    black_box(art.grammar.num_pda_states())
+                });
+            },
+        );
+    }
+    cfgm_grp.finish();
 }
 
 criterion_group!(benches, bench_step_latency);

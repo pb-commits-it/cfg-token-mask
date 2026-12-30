@@ -1,6 +1,6 @@
 //! 64-byte-aligned byte radix trie (`VocabIndex`).
 
-use crate::errors::VocabError;
+use crate::errors::{CacheError, VocabError};
 use crate::hf_vocab::parse_hf_tokenizer_json;
 pub use crate::utf8_carry::Utf8Carry;
 use sha2::{Digest, Sha256};
@@ -211,6 +211,255 @@ impl VocabIndex {
         let s = node.token_offset as usize;
         &self.leaf_tokens[s..s + node.token_count as usize]
     }
+
+    #[inline]
+    pub(crate) fn total_token_bytes(&self) -> usize {
+        self.tokens.iter().map(Vec::len).sum()
+    }
+
+    pub(crate) fn raw_trie_parts(&self) -> RawTrieParts<'_> {
+        RawTrieParts {
+            nodes: &self.nodes,
+            prefix_bytes: &self.prefix_bytes,
+            child_bytes: &self.child_bytes,
+            child_targets: &self.child_targets,
+            leaf_tokens: &self.leaf_tokens,
+        }
+    }
+
+    /// Validated direct constructor from deserialized `.cfgm` trie tables (zero `TrieBuilder` rebuild).
+    /// Verifies node bounds, strict ascending `child_bytes`, single-pass acyclicity + reachability,
+    /// UTF-8 carry invariants, token path equivalence, and chunked 16 KiB SHA-256 re-derivation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_trie_parts(
+        tokens: Vec<Vec<u8>>,
+        eos_token_id: u32,
+        expected_sha256: [u8; 32],
+        nodes: Vec<CacheAlignedTrieNode>,
+        prefix_bytes: Vec<u8>,
+        child_bytes: Vec<u8>,
+        child_targets: Vec<u32>,
+        leaf_tokens: Vec<u32>,
+    ) -> Result<Self, CacheError> {
+        if tokens.is_empty()
+            || eos_token_id as usize >= tokens.len()
+            || nodes.is_empty()
+            || child_bytes.len() != child_targets.len()
+        {
+            return Err(CacheError::CorruptPayload("invalid trie header state"));
+        }
+
+        // Chunked 16 KiB SHA-256 re-derivation matching `VocabIndex::from_byte_tokens`.
+        let mut hasher = Sha256::new();
+        let mut chunk = Vec::with_capacity(16_384);
+        let flush = |h: &mut Sha256, buf: &mut Vec<u8>| {
+            if !buf.is_empty() {
+                h.update(&buf[..]);
+                buf.clear();
+            }
+        };
+        chunk.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+        chunk.extend_from_slice(&eos_token_id.to_le_bytes());
+        let mut expected_leaf_count = 0usize;
+        for (idx, t) in tokens.iter().enumerate() {
+            if t.len() > MAX_TOKEN_BYTES {
+                return Err(CacheError::CorruptPayload(
+                    "trie token exceeds MAX_TOKEN_BYTES",
+                ));
+            }
+            if idx as u32 != eos_token_id && !t.is_empty() {
+                expected_leaf_count += 1;
+            }
+            if chunk.len() + 4 + t.len() > 16_384 {
+                flush(&mut hasher, &mut chunk);
+            }
+            chunk.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            chunk.extend_from_slice(t);
+        }
+        flush(&mut hasher, &mut chunk);
+        let derived_sha: [u8; 32] = hasher.finalize().into();
+        if derived_sha != expected_sha256 {
+            return Err(CacheError::VocabMismatch);
+        }
+
+        // Validate node slice bounds and strict ascending child_bytes.
+        let num_nodes = nodes.len();
+        for node in &nodes {
+            let p_end = (node.prefix_offset as usize)
+                .checked_add(node.prefix_len as usize)
+                .ok_or(CacheError::CorruptPayload("trie prefix_offset overflow"))?;
+            if p_end > prefix_bytes.len() {
+                return Err(CacheError::CorruptPayload("trie prefix out of bounds"));
+            }
+            let c_start = node.children_offset as usize;
+            let c_end = c_start
+                .checked_add(node.child_count as usize)
+                .ok_or(CacheError::CorruptPayload("trie children_offset overflow"))?;
+            if c_end > child_bytes.len() {
+                return Err(CacheError::CorruptPayload("trie children out of bounds"));
+            }
+            let cslice = &child_bytes[c_start..c_end];
+            if cslice.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(CacheError::CorruptPayload(
+                    "trie child_bytes not strictly ascending",
+                ));
+            }
+            for &cid in &child_targets[c_start..c_end] {
+                if cid as usize >= num_nodes {
+                    return Err(CacheError::CorruptPayload(
+                        "trie child target out of bounds",
+                    ));
+                }
+            }
+            let t_end = (node.token_offset as usize)
+                .checked_add(node.token_count as usize)
+                .ok_or(CacheError::CorruptPayload("trie token_offset overflow"))?;
+            if t_end > leaf_tokens.len() {
+                return Err(CacheError::CorruptPayload("trie leaf_tokens out of bounds"));
+            }
+        }
+
+        // Single-pass iterative DFS verifying tree acyclicity, full reachability (`visited == num_nodes`),
+        // Utf8Carry invariants, and exact token-byte correspondence.
+        let mut visited = vec![false; num_nodes];
+        let mut seen_tokens = vec![false; tokens.len()];
+        let mut visited_count = 0usize;
+        let mut leaf_count = 0usize;
+
+        enum Frame {
+            Enter {
+                node_id: usize,
+                edge_byte: Option<u8>,
+                in_carry: Utf8Carry,
+                in_valid: bool,
+            },
+            Leave {
+                pop_bytes: usize,
+            },
+        }
+        let mut dfs: Vec<Frame> = vec![Frame::Enter {
+            node_id: 0,
+            edge_byte: None,
+            in_carry: Utf8Carry::complete(),
+            in_valid: true,
+        }];
+        let mut path: Vec<u8> = Vec::with_capacity(MAX_TOKEN_BYTES);
+
+        while let Some(frame) = dfs.pop() {
+            match frame {
+                Frame::Leave { pop_bytes } => {
+                    let new_len = path.len().saturating_sub(pop_bytes);
+                    path.truncate(new_len);
+                }
+                Frame::Enter {
+                    node_id,
+                    edge_byte,
+                    mut in_carry,
+                    mut in_valid,
+                } => {
+                    if visited[node_id] {
+                        return Err(CacheError::CorruptPayload("cyclic or shared trie node"));
+                    }
+                    visited[node_id] = true;
+                    visited_count += 1;
+
+                    let node = &nodes[node_id];
+                    let p_start = node.prefix_offset as usize;
+                    let p_slice = &prefix_bytes[p_start..p_start + node.prefix_len as usize];
+                    let added = usize::from(edge_byte.is_some()) + p_slice.len();
+                    if path.len() + added > MAX_TOKEN_BYTES {
+                        return Err(CacheError::CorruptPayload(
+                            "trie path exceeds MAX_TOKEN_BYTES",
+                        ));
+                    }
+                    if let Some(eb) = edge_byte {
+                        path.push(eb);
+                    }
+                    path.extend_from_slice(p_slice);
+
+                    for &b in p_slice {
+                        if in_valid {
+                            match in_carry.feed_byte(b) {
+                                Ok(n) => in_carry = n,
+                                Err(_) => in_valid = false,
+                            }
+                        }
+                    }
+                    if node.carry_from_root != in_carry || (node.valid_utf8_prefix != 0) != in_valid
+                    {
+                        return Err(CacheError::CorruptPayload(
+                            "trie node Utf8Carry invariant mismatch",
+                        ));
+                    }
+
+                    let t_start = node.token_offset as usize;
+                    let t_slice = &leaf_tokens[t_start..t_start + node.token_count as usize];
+                    for &tid in t_slice {
+                        if tid == eos_token_id || (tid as usize) >= tokens.len() {
+                            return Err(CacheError::CorruptPayload("invalid trie leaf token_id"));
+                        }
+                        if seen_tokens[tid as usize]
+                            || tokens[tid as usize].as_slice() != path.as_slice()
+                        {
+                            return Err(CacheError::CorruptPayload(
+                                "trie leaf token does not match token table bytes",
+                            ));
+                        }
+                        seen_tokens[tid as usize] = true;
+                        leaf_count += 1;
+                    }
+
+                    dfs.push(Frame::Leave { pop_bytes: added });
+                    let c_start = node.children_offset as usize;
+                    let c_end = c_start + node.child_count as usize;
+                    for (&eb, &cid) in child_bytes[c_start..c_end]
+                        .iter()
+                        .zip(child_targets[c_start..c_end].iter())
+                        .rev()
+                    {
+                        let (mut cc, mut cok) = (in_carry, in_valid);
+                        if cok {
+                            match cc.feed_byte(eb) {
+                                Ok(n) => cc = n,
+                                Err(_) => cok = false,
+                            }
+                        }
+                        dfs.push(Frame::Enter {
+                            node_id: cid as usize,
+                            edge_byte: Some(eb),
+                            in_carry: cc,
+                            in_valid: cok,
+                        });
+                    }
+                }
+            }
+        }
+
+        if visited_count != num_nodes || leaf_count != expected_leaf_count {
+            return Err(CacheError::CorruptPayload(
+                "trie has unreachable nodes or missing tokens",
+            ));
+        }
+
+        Ok(Self {
+            tokens,
+            eos_token_id,
+            sha256: derived_sha,
+            nodes,
+            prefix_bytes,
+            child_bytes,
+            child_targets,
+            leaf_tokens,
+        })
+    }
+}
+
+pub(crate) struct RawTrieParts<'a> {
+    pub nodes: &'a [CacheAlignedTrieNode],
+    pub prefix_bytes: &'a [u8],
+    pub child_bytes: &'a [u8],
+    pub child_targets: &'a [u32],
+    pub leaf_tokens: &'a [u32],
 }
 
 mod u8_or_u32 {

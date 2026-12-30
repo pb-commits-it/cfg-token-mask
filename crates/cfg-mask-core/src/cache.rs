@@ -1,5 +1,6 @@
 //! `CTMK\x01` binary artifact serializer and untrusted validator (64B-aligned `[u64]` bitsets + CRC-32C).
 
+use crate::cfgm::{crc32c_update, DEFAULT_MAX_CFGM_DECODED_BYTES, MAX_ARTIFACT_VOCAB_SIZE};
 use crate::errors::CacheError;
 use crate::pda::{compute_pda_fingerprint, CompiledGrammar};
 use crate::pda_compile::{CompiledStateMeta, PopSuffixGroup};
@@ -13,30 +14,6 @@ use std::sync::Arc;
 
 const HEADER_ALIGNED_LEN: usize = 128; // 88B prefix + 40B zero pad -> 64B-aligned bitset array
 
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = (crc >> 8) ^ CRC32C_TABLE[((crc as u8) ^ b) as usize];
-    }
-    crc
-}
-
 fn compute_cache_crc(buf: &[u8]) -> u32 {
     let mut crc = !0u32;
     crc = crc32c_update(crc, &buf[0..84]);
@@ -45,8 +22,35 @@ fn compute_cache_crc(buf: &[u8]) -> u32 {
 }
 
 pub(crate) fn serialize_cache(g: &CompiledGrammar) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(HEADER_ALIGNED_LEN + g.bitsets.len() * 8 + g.token_data.len() + 1024);
+    serialize_cache_checked(g, DEFAULT_MAX_CFGM_DECODED_BYTES).expect(
+        "CTMK dense bitset serialization exceeds DEFAULT_MAX_CFGM_DECODED_BYTES; use try_to_cache_bytes or to_cfgm_bytes",
+    )
+}
+
+pub(crate) fn serialize_cache_checked(
+    g: &CompiledGrammar,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CacheError> {
+    let dense_words = g
+        .states
+        .len()
+        .checked_mul(g.bitset_stride_u64)
+        .ok_or(CacheError::CorruptPayload("CTMK bitset words overflow"))?;
+    let dense_bytes = dense_words
+        .checked_mul(8)
+        .ok_or(CacheError::CorruptPayload("CTMK bitset byte overflow"))?;
+    let min_required = HEADER_ALIGNED_LEN
+        .checked_add(dense_bytes)
+        .and_then(|v| v.checked_add(g.token_data.len()))
+        .ok_or(CacheError::CorruptPayload("CTMK size overflow"))?;
+    if min_required > max_bytes {
+        return Err(CacheError::DecodedSizeLimitExceeded {
+            required: min_required,
+            limit: max_bytes,
+        });
+    }
+
+    let mut out = Vec::with_capacity(min_required.saturating_add(1024));
     out.extend_from_slice(b"CTMK");
     out.push(1u8); // version
     out.push(0u8); // little-endian
@@ -59,8 +63,12 @@ pub(crate) fn serialize_cache(g: &CompiledGrammar) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // crc32c placeholder at 84..88
     out.resize(HEADER_ALIGNED_LEN, 0u8);
 
-    for &w in &g.bitsets {
-        out.extend_from_slice(&w.to_le_bytes());
+    let stride = g.bitset_stride_u64;
+    for &row_id in &g.state_bitset_row {
+        let r = row_id as usize;
+        for &w in &g.bitsets[r * stride..(r + 1) * stride] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
     }
     while out.len() % 64 != 0 {
         out.push(0u8);
@@ -112,7 +120,13 @@ pub(crate) fn serialize_cache(g: &CompiledGrammar) -> Vec<u8> {
 
     let crc = compute_cache_crc(&out);
     out[84..88].copy_from_slice(&crc.to_le_bytes());
-    out
+    if out.len() > max_bytes {
+        return Err(CacheError::DecodedSizeLimitExceeded {
+            required: out.len(),
+            limit: max_bytes,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn deserialize_cache(
@@ -126,7 +140,7 @@ pub(crate) fn deserialize_cache(
         return Err(CacheError::BadMagic);
     }
     if bytes[4] != 1 {
-        return Err(CacheError::UnsupportedVersion(bytes[4]));
+        return Err(CacheError::UnsupportedVersion(u16::from(bytes[4])));
     }
     if bytes[5] != 0 {
         return Err(CacheError::EndianMismatch(bytes[5]));
@@ -151,7 +165,7 @@ pub(crate) fn deserialize_cache(
     let num_states = u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize;
     let stride = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
     if vocab_size == 0
-        || vocab_size > 2_000_000
+        || vocab_size > MAX_ARTIFACT_VOCAB_SIZE
         || stride != vocab_size.div_ceil(64)
         || num_states == 0
         || num_states > MAX_CACHE_STATES
@@ -377,6 +391,7 @@ pub(crate) fn deserialize_cache(
         limits,
         &states,
     );
+    let state_bitset_row: Vec<u32> = (0..num_states as u32).collect();
     Ok(CompiledGrammar {
         vocab_sha256,
         grammar_sha256,
@@ -388,6 +403,7 @@ pub(crate) fn deserialize_cache(
         root_entry,
         states,
         metas,
+        state_bitset_row,
         bitsets,
         token_offsets,
         token_data,

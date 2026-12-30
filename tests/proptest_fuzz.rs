@@ -142,4 +142,37 @@ proptest! {
             prop_assert!(CompiledGrammar::from_cache_bytes(&bytes[..truncate_at], vocab.sha256()).is_err());
         }
     }
+
+    #[test]
+    fn prop_cfgm_arbitrary_byte_corruption_and_random_streams_never_panic(
+        flip_idx in 0usize..8192,
+        flip_mask in 1u8..=255u8,
+        truncate_at in 0usize..1024,
+        garbage in prop::collection::vec(any::<u8>(), 0..512)
+    ) {
+        let vocab = fuzz_vocab();
+        let g = CompiledGrammar::compile_ebnf(
+            r#"root ::= "(" root ")" | "a" ;"#,
+            &vocab,
+            CompileLimits::default(),
+        )
+        .unwrap();
+        let bytes = g.to_cfgm_bytes(&vocab).unwrap();
+
+        let mut flipped = bytes.clone();
+        let pos = flip_idx % flipped.len();
+        flipped[pos] ^= flip_mask;
+        prop_assert!(cfg_mask_core::CompiledArtifact::from_cfgm_bytes(&flipped, None, None).is_err());
+        prop_assert!(CompiledGrammar::from_cfgm_bytes_with_vocab(&flipped, &vocab, None).is_err());
+
+        if truncate_at < bytes.len() {
+            prop_assert!(
+                cfg_mask_core::CompiledArtifact::from_cfgm_bytes(&bytes[..truncate_at], None, None)
+                    .is_err()
+            );
+        }
+
+        // Random byte streams must return Err cleanly without panicking or OOMing.
+        prop_assert!(cfg_mask_core::CompiledArtifact::from_cfgm_bytes(&garbage, None, None).is_err());
+    }
 }

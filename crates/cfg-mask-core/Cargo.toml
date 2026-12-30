@@ -39,6 +39,10 @@ path = "../../tests/repo_hygiene.rs"
 name = "speculative_snapshots"
 path = "../../tests/speculative_snapshots.rs"
 
+[[test]]
+name = "cfgm_artifact"
+path = "../../tests/cfgm_artifact.rs"
+
 [[bench]]
 name = "step_latency"
 path = "../../benches/step_latency.rs"

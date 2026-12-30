@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod cfgm;
 pub mod dfa;
 mod ebnf;
 pub mod errors;
@@ -26,6 +27,7 @@ mod utf8_carry;
 mod utf8_dfa;
 mod utf8_ranges;
 
+pub use cfgm::{CompiledArtifact, DEFAULT_MAX_CFGM_DECODED_BYTES};
 pub use errors::{CacheError, CompileError, StepError, Utf8StepError, VocabError};
 pub use pda::{CompiledGrammar, MaskState, OwnedMaskState};
 pub use speculative::{

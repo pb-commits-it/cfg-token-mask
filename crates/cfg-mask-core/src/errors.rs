@@ -116,11 +116,13 @@ impl std::error::Error for CompileError {}
 pub enum CacheError {
     Truncated,
     BadMagic,
-    UnsupportedVersion(u8),
+    UnsupportedVersion(u16),
+    UnsupportedFlags(u16),
     EndianMismatch(u8),
     VocabMismatch,
     GrammarMismatch,
     ChecksumMismatch,
+    DecodedSizeLimitExceeded { required: usize, limit: usize },
     CorruptPayload(&'static str),
 }
 
@@ -128,8 +130,9 @@ impl fmt::Display for CacheError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => write!(f, "cache artifact is truncated"),
-            Self::BadMagic => write!(f, "cache magic mismatch (expected CTMK)"),
+            Self::BadMagic => write!(f, "cache magic mismatch (expected CTMK or CFGM)"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported cache version {v}"),
+            Self::UnsupportedFlags(fl) => write!(f, "unsupported cache flags 0x{fl:04X}"),
             Self::EndianMismatch(e) => write!(f, "unsupported cache endianness tag {e}"),
             Self::VocabMismatch => write!(
                 f,
@@ -139,6 +142,10 @@ impl fmt::Display for CacheError {
                 write!(f, "cache grammar SHA-256 does not match expected grammar")
             }
             Self::ChecksumMismatch => write!(f, "cache CRC-32C checksum mismatch"),
+            Self::DecodedSizeLimitExceeded { required, limit } => write!(
+                f,
+                "decoded artifact footprint {required} bytes exceeds budget {limit} bytes"
+            ),
             Self::CorruptPayload(msg) => write!(f, "corrupt cache payload: {msg}"),
         }
     }

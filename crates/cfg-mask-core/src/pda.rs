@@ -1,6 +1,9 @@
 //! Pushdown stack automaton, `[u64]` token bitmask engine, and branchless `f32` logit masker.
 
-use crate::cache::{deserialize_cache, serialize_cache};
+use crate::cache::{deserialize_cache, serialize_cache, serialize_cache_checked};
+use crate::cfgm::{
+    deserialize_cfgm_with_vocab_and_budget, serialize_cfgm, DEFAULT_MAX_CFGM_DECODED_BYTES,
+};
 use crate::ebnf::parse_ebnf;
 use crate::errors::{CacheError, CompileError, StepError};
 use crate::ir::GrammarIr;
@@ -72,6 +75,7 @@ pub struct CompiledGrammar {
     pub(crate) root_entry: u32,
     pub(crate) states: Vec<PdaState>,
     pub(crate) metas: Vec<CompiledStateMeta>,
+    pub(crate) state_bitset_row: Vec<u32>,
     pub(crate) bitsets: Vec<u64>,
     pub(crate) token_offsets: Vec<u32>,
     pub(crate) token_data: Vec<u8>,
@@ -121,7 +125,26 @@ impl CompiledGrammar {
                 limit: MAX_ACTIVE_CONFIGS,
             });
         }
-        let (bitsets, metas, stride) = precompute_bitsets(&graph, vocab, lim.max_stack_depth)?;
+        let (raw_bitsets, metas, stride) = precompute_bitsets(&graph, vocab, lim.max_stack_depth)?;
+        let n_states = graph.states.len();
+        let mut row_map: std::collections::HashMap<&[u64], u32> =
+            std::collections::HashMap::with_capacity(n_states);
+        let mut bitsets: Vec<u64> = Vec::new();
+        let mut state_bitset_row: Vec<u32> = Vec::with_capacity(n_states);
+        let mut unique_rows = 0u32;
+        for st_idx in 0..n_states {
+            let row = &raw_bitsets[st_idx * stride..(st_idx + 1) * stride];
+            let rid = if let Some(&existing) = row_map.get(row) {
+                existing
+            } else {
+                let id = unique_rows;
+                unique_rows += 1;
+                row_map.insert(row, id);
+                bitsets.extend_from_slice(row);
+                id
+            };
+            state_bitset_row.push(rid);
+        }
 
         let v = vocab.vocab_size();
         let mut token_offsets = Vec::with_capacity(v + 1);
@@ -157,6 +180,7 @@ impl CompiledGrammar {
             root_entry: graph.root_entry,
             states: graph.states,
             metas,
+            state_bitset_row,
             bitsets,
             token_offsets,
             token_data,
@@ -166,6 +190,56 @@ impl CompiledGrammar {
 
     pub fn to_cache_bytes(&self) -> Vec<u8> {
         serialize_cache(self)
+    }
+
+    /// Size-checked `CTMK\x01` serialization bounding expanded dense bitset output to `max_bytes`.
+    pub fn try_to_cache_bytes(&self, max_bytes: usize) -> Result<Vec<u8>, CacheError> {
+        serialize_cache_checked(self, max_bytes)
+    }
+
+    /// Serialize into a deterministic `.cfgm` v1 artifact embedding validated vocab trie tables.
+    pub fn to_cfgm_bytes(&self, vocab: &VocabIndex) -> Result<Vec<u8>, CacheError> {
+        serialize_cfgm(self, vocab, None)
+    }
+
+    /// Serialize into a deterministic `.cfgm` v1 artifact, failing closed if the decoded footprint
+    /// would exceed `max_decoded_bytes`.
+    pub fn to_cfgm_bytes_with_budget(
+        &self,
+        vocab: &VocabIndex,
+        max_decoded_bytes: usize,
+    ) -> Result<Vec<u8>, CacheError> {
+        serialize_cfgm(self, vocab, Some(max_decoded_bytes))
+    }
+
+    /// Load a `.cfgm` v1 artifact against an already-resident `VocabIndex` (skipping `TRIE` decode),
+    /// enforcing `DEFAULT_MAX_CFGM_DECODED_BYTES` (`256 MiB`).
+    pub fn from_cfgm_bytes_with_vocab(
+        bytes: &[u8],
+        vocab: &VocabIndex,
+        expected_grammar_sha: Option<[u8; 32]>,
+    ) -> Result<Self, CacheError> {
+        deserialize_cfgm_with_vocab_and_budget(
+            bytes,
+            vocab,
+            expected_grammar_sha,
+            DEFAULT_MAX_CFGM_DECODED_BYTES,
+        )
+    }
+
+    /// Load a `.cfgm` v1 artifact against a resident `VocabIndex` with a caller-specified decode budget.
+    pub fn from_cfgm_bytes_with_vocab_and_budget(
+        bytes: &[u8],
+        vocab: &VocabIndex,
+        expected_grammar_sha: Option<[u8; 32]>,
+        max_decoded_bytes: usize,
+    ) -> Result<Self, CacheError> {
+        deserialize_cfgm_with_vocab_and_budget(
+            bytes,
+            vocab,
+            expected_grammar_sha,
+            max_decoded_bytes,
+        )
     }
 
     pub fn from_cache_bytes(
@@ -646,7 +720,8 @@ pub(crate) fn write_valid_bitmask_raw(
         }
         let st_idx = cfg.state as usize;
         let meta = &g.metas[st_idx];
-        let src = &g.bitsets[st_idx * stride..st_idx * stride + n];
+        let row_idx = g.state_bitset_row[st_idx] as usize;
+        let src = &g.bitsets[row_idx * stride..row_idx * stride + n];
         let depth = cfg.stack.len() + 1;
 
         if depth <= meta.fast_safe_depth as usize {
@@ -744,7 +819,8 @@ pub(crate) fn apply_logit_mask_f32_raw(
             if cfg.stack.len() < meta.fast_safe_depth as usize
                 && (meta.pop_groups.is_empty() || cfg.stack.is_empty())
             {
-                let src = &g.bitsets[st_idx * stride..(st_idx + 1) * stride];
+                let row_idx = g.state_bitset_row[st_idx] as usize;
+                let src = &g.bitsets[row_idx * stride..(row_idx + 1) * stride];
                 apply_words_to_logits(src, g.vocab_size, logits);
                 return;
             }

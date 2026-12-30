@@ -3,6 +3,7 @@
 /.toolchain/
 /.venv/
 *.ctmk
+*.cfgm
 __pycache__/
 *.py[cod]
 .pytest_cache/
