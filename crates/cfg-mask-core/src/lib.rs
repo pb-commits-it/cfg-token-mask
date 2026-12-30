@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod cfgm;
 pub mod dfa;
+pub mod diagnostics;
 mod ebnf;
 pub mod errors;
 mod hf_vocab;
@@ -28,6 +29,10 @@ mod utf8_dfa;
 mod utf8_ranges;
 
 pub use cfgm::{CompiledArtifact, DEFAULT_MAX_CFGM_DECODED_BYTES};
+pub use diagnostics::{
+    AllowedTokenSample, ConflictHotspot, GrammarDiagnostics, SchemaLoweringStats, StateDiagnostics,
+    UnionDisambiguationKind,
+};
 pub use errors::{CacheError, CompileError, StepError, Utf8StepError, VocabError};
 pub use pda::{CompiledGrammar, MaskState, OwnedMaskState};
 pub use speculative::{

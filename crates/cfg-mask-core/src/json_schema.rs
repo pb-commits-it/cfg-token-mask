@@ -2,6 +2,7 @@
 //! numeric bounds & `multipleOf`, bounded `pattern`/`minLength`/`maxLength`, `properties`, `required`, `minItems`).
 
 use crate::dfa::{ByteDfa, DEAD_STATE};
+use crate::diagnostics::SchemaLoweringStats;
 use crate::errors::CompileError;
 use crate::ir::{GrammarIr, IrExpr};
 use crate::json_dfa::{compile_constrained_json_string, compile_exact_json_key_dfa};
@@ -22,6 +23,14 @@ pub fn compile_json_schema_str(
     vocab: &VocabIndex,
     lim: CompileLimits,
 ) -> Result<CompiledGrammar, CompileError> {
+    compile_json_schema_with_stats(schema, vocab, lim).map(|(g, _)| g)
+}
+
+pub fn compile_json_schema_with_stats(
+    schema: &str,
+    vocab: &VocabIndex,
+    lim: CompileLimits,
+) -> Result<(CompiledGrammar, SchemaLoweringStats), CompileError> {
     if schema.len() > lim.max_schema_bytes {
         return Err(CompileError::SchemaTooLarge {
             len: schema.len(),
@@ -46,12 +55,14 @@ pub fn compile_json_schema_str(
     let top_rule = ctx.alloc_rule("$top");
     ctx.rules[top_rule].expr = IrExpr::Seq(vec![ws.clone(), IrExpr::RuleRef(root_val_rule), ws]);
 
+    let stats = ctx.stats;
     let ir = GrammarIr {
         rules: ctx.rules,
         root: top_rule,
     };
     let sha: [u8; 32] = Sha256::digest(schema.as_bytes()).into();
-    CompiledGrammar::from_ir(&ir, sha, vocab, lim)
+    let grammar = CompiledGrammar::from_ir(&ir, sha, vocab, lim)?;
+    Ok((grammar, stats))
 }
 
 const MAX_SCHEMA_DEPTH: usize = 128;
@@ -368,6 +379,7 @@ fn lower_schema_obj(
         let ref_str = ref_val
             .as_str()
             .ok_or_else(|| CompileError::InvalidJsonSchema("'$ref' must be a string".into()))?;
+        ctx.stats.ref_count += 1;
         match ctx.ref_memo.get(ref_str).copied() {
             Some(RefState::InProgress(id) | RefState::Resolved(Some(id))) => {
                 return Ok(Some(IrExpr::RuleRef(id)));
@@ -846,6 +858,7 @@ fn lower_typed(
             if !nc.has_any() {
                 return Ok(Some(ctx.json_int()));
             }
+            ctx.stats.numeric_constrained_fields += 1;
             let dfa = compile_constrained_json_number(true, &nc, false, ctx.lim)?;
             if dfa.start_state() == DEAD_STATE {
                 return Ok(None);
@@ -858,6 +871,7 @@ fn lower_typed(
             if !nc.has_any() {
                 return Ok(Some(ctx.json_num()));
             }
+            ctx.stats.numeric_constrained_fields += 1;
             let dfa = compile_constrained_json_number(false, &nc, false, ctx.lim)?;
             if dfa.start_state() == DEAD_STATE {
                 return Ok(None);
@@ -877,6 +891,7 @@ fn lower_typed(
             if pat.is_none() && min_l.is_none() && max_l.is_none() {
                 return Ok(Some(ctx.json_str()?));
             }
+            ctx.stats.string_constrained_fields += 1;
             let dfa = compile_constrained_json_string(pat, min_l, max_l, ctx.lim)?;
             if dfa.start_state() == DEAD_STATE {
                 return Ok(None);
@@ -967,6 +982,11 @@ pub(crate) fn lower_object_type(
                 required: true,
             });
         }
+    }
+    if props.len() <= 10 {
+        ctx.stats.subset_objects += 1;
+    } else {
+        ctx.stats.ordered_objects += 1;
     }
     Ok(Some(build_object_expr(ctx, props, additional)?))
 }

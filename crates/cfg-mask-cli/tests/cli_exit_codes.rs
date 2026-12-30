@@ -88,6 +88,52 @@ fn cli_compile_trace_and_exit_codes_0_1_2() {
         .status()
         .unwrap();
     assert_eq!(tr_reject.code(), Some(1));
+    assert_eq!(&fs::read(&cache_path).unwrap()[0..4], b"CTMK");
+
+    // 5. Compile to .cfgm v1 (auto-inferred) and auto-detect CFGM magic in trace
+    let cfgm_path = dir.join("out.cfgm");
+    let st_cfgm = Command::new(bin())
+        .args([
+            "compile",
+            "--synthetic-vocab",
+            "512",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "-o",
+            cfgm_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(st_cfgm.code(), Some(0));
+    assert_eq!(&fs::read(&cfgm_path).unwrap()[0..4], b"CFGM");
+
+    let tr_cfgm_ok = Command::new(bin())
+        .args([
+            "trace",
+            "--synthetic-vocab",
+            "512",
+            "--cache",
+            cfgm_path.to_str().unwrap(),
+            "--input",
+            valid_input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(tr_cfgm_ok.code(), Some(0));
+
+    let tr_cfgm_reject = Command::new(bin())
+        .args([
+            "trace",
+            "--synthetic-vocab",
+            "512",
+            "--cache",
+            cfgm_path.to_str().unwrap(),
+            "--input",
+            invalid_input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(tr_cfgm_reject.code(), Some(1));
 
     let _ = fs::remove_dir_all(&dir);
 }

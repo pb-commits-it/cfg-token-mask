@@ -1,6 +1,7 @@
 //! Shared RFC 8259 JSON primitive rules and RFC 6901 JSON Pointer `$ref` resolution.
 
 use crate::dfa::{ByteDfa, DEAD_STATE};
+use crate::diagnostics::SchemaLoweringStats;
 use crate::errors::CompileError;
 use crate::ir::{IrExpr, IrRule};
 use crate::json_dfa::compile_codepoint_length_dfa;
@@ -27,6 +28,7 @@ pub(crate) struct SchemaCtx<'a> {
     pub rules: Vec<IrRule>,
     pub ref_memo: HashMap<String, RefState>,
     pub depth: usize,
+    pub stats: SchemaLoweringStats,
     ir_budget_used: usize,
     dfa_budget_used: usize,
     ws_rule: Option<usize>,
@@ -50,6 +52,7 @@ impl<'a> SchemaCtx<'a> {
             rules: Vec::new(),
             ref_memo: HashMap::new(),
             depth: 0,
+            stats: SchemaLoweringStats::default(),
             ir_budget_used: 0,
             dfa_budget_used: 0,
             ws_rule: None,

@@ -127,10 +127,16 @@ let lookahead = state.mask_speculative_tree(&tree)?; // 16 MiB default cap; or m
 ### CLI (`cfg-token-mask`)
 
 ```bash
-cfg-token-mask compile --vocab tokenizer.json --schema schema.json -o schema.ctmk
-cfg-token-mask trace   --vocab tokenizer.json --cache schema.ctmk --input payload.json
+cfg-token-mask compile --vocab tokenizer.json --schema schema.json -o schema.cfgm   # --format cfgm|ctmk (auto-inferred)
+cfg-token-mask explain --vocab tokenizer.json --schema schema.json --json           # PDA metrics, lowering stats & conflict hotspots
+cfg-token-mask trace   --cache schema.cfgm --input - --stream --top-tokens 8        # Streaming NDJSON debugger (auto-detects CFGM/CTMK)
+cfg-token-mask trace   --cache schema.cfgm --tokens 123,34,105,100,34,58,49,125,0 --json
 cfg-token-mask conformance --suite tests/fixtures/json_schema_draft2020_12.json
 ```
+
+- `compile` infers `.cfgm` v1 vs `CTMK\x01` from the output extension (or explicit `--format cfgm|ctmk`) and accepts `--max-decoded-bytes <B>`.
+- `explain` reports PDA state/row counts, `SchemaLoweringStats` (`subset_objects`, `ordered_objects`, numeric/string constrained fields, `oneOf` disambiguation modes), first-byte `conflict_hotspots`, and initial allowed-token samples (emitting structured diagnostic JSON on compile errors with exit code `2`).
+- `trace` auto-detects `CFGM` (including standalone loading without `--vocab`) vs `CTMK` magic, accepts `--input <file | ->` (stdin streaming) or `--tokens <id,id,...>`, and supports quiet mode (default), `--verbose`, `--json`, or per-step NDJSON `--stream` with exact rejection byte offset and expected-token samples.
 
 Exit codes: `0` success, `1` conformance or token-step rejection, `2` invalid grammar or resource limit exceeded.
 

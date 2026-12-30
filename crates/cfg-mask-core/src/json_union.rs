@@ -6,6 +6,7 @@
 //! full untyped-branch domain modeling, and value-canonical tagged-union object disjointness.
 
 use crate::dfa::ByteDfa;
+use crate::diagnostics::UnionDisambiguationKind;
 use crate::errors::CompileError;
 use crate::ir::IrExpr;
 use crate::json_dfa::{
@@ -36,6 +37,7 @@ pub(crate) fn lower_any_of(
         });
     }
     ctx.charge_ir(arr.len())?;
+    ctx.stats.any_of_count += 1;
     let mut branches = Vec::new();
     for sub in arr {
         let lowered = match outer_types {
@@ -135,10 +137,17 @@ pub(crate) fn lower_one_of(
         });
     }
     ctx.charge_ir(arr.len())?;
+    ctx.stats.one_of_count += 1;
     if arr.is_empty() {
+        ctx.stats
+            .one_of_modes
+            .push(UnionDisambiguationKind::SingleOrEmpty);
         return Ok(None);
     }
     if arr.len() == 1 {
+        ctx.stats
+            .one_of_modes
+            .push(UnionDisambiguationKind::SingleOrEmpty);
         return match outer_types {
             Some(mask) => lower_schema_with_type_mask(ctx, &arr[0], mask),
             None => lower_schema(ctx, &arr[0]),
@@ -150,6 +159,7 @@ pub(crate) fn lower_one_of(
         collect_one_of_branch(ctx, sub, outer_types, &mut parts)?;
     }
 
+    let mut used_special_mode = false;
     let mut alts: Vec<IrExpr> = Vec::new();
 
     // 1. Null partition
@@ -184,6 +194,10 @@ pub(crate) fn lower_one_of(
             }
         }
     } else if parts.number_branches.len() >= 2 {
+        used_special_mode = true;
+        ctx.stats
+            .one_of_modes
+            .push(UnionDisambiguationKind::RegularDfaXor);
         let refs: Vec<&ByteDfa> = parts
             .number_branches
             .iter()
@@ -220,6 +234,10 @@ pub(crate) fn lower_one_of(
             }
         }
     } else if parts.string_branches.len() >= 2 {
+        used_special_mode = true;
+        ctx.stats
+            .one_of_modes
+            .push(UnionDisambiguationKind::RegularDfaXor);
         let refs: Vec<&ByteDfa> = parts
             .string_branches
             .iter()
@@ -236,13 +254,27 @@ pub(crate) fn lower_one_of(
     }
 
     // 5. Array partition
-    if let Some(arr_expr) = resolve_array_one_of(ctx, parts.array_branches)? {
+    if let Some((arr_expr, arr_mode)) = resolve_array_one_of(ctx, parts.array_branches)? {
+        if let Some(m) = arr_mode {
+            used_special_mode = true;
+            ctx.stats.one_of_modes.push(m);
+        }
         alts.push(arr_expr);
     }
 
     // 6. Object partition (including value-canonical tagged-union & key-incompatibility proofs)
-    if let Some(obj_expr) = resolve_object_one_of(ctx, parts.object_branches)? {
+    if let Some((obj_expr, obj_mode)) = resolve_object_one_of(ctx, parts.object_branches)? {
+        if let Some(m) = obj_mode {
+            used_special_mode = true;
+            ctx.stats.one_of_modes.push(m);
+        }
         alts.push(obj_expr);
+    }
+
+    if !used_special_mode {
+        ctx.stats
+            .one_of_modes
+            .push(UnionDisambiguationKind::DisjointValueTypes);
     }
 
     if alts.is_empty() {
@@ -371,6 +403,7 @@ fn collect_one_of_branch<'a>(
                         });
                     }
                 } else {
+                    ctx.stats.numeric_constrained_fields += 1;
                     let full_dfa =
                         compile_constrained_json_number(is_int, &num_constraints, false, ctx.lim)?;
                     let canon_dfa = if is_int {
@@ -399,6 +432,7 @@ fn collect_one_of_branch<'a>(
                         full_single: SingleStrKind::Unconstrained,
                     });
                 } else {
+                    ctx.stats.string_constrained_fields += 1;
                     let dec = compile_decoded_json_string_dfa(pat, min_l, max_l, ctx.lim)?;
                     if !dec.is_empty() {
                         parts.string_branches.push(StrBranch::Dfa {
@@ -580,17 +614,18 @@ fn lower_unconstrained_object(ctx: &mut SchemaCtx<'_>) -> Result<Option<IrExpr>,
 fn resolve_array_one_of(
     ctx: &mut SchemaCtx<'_>,
     mut branches: Vec<ArrayBranch<'_>>,
-) -> Result<Option<IrExpr>, CompileError> {
+) -> Result<Option<(IrExpr, Option<UnionDisambiguationKind>)>, CompileError> {
     if branches.is_empty() {
         return Ok(None);
     }
     if branches.len() == 1 {
-        return match branches.pop().unwrap() {
-            ArrayBranch::Any => lower_unconstrained_array(ctx),
-            ArrayBranch::Schema(obj) => lower_array_type(ctx, obj),
-            ArrayBranch::Ref(r) => lower_ref_expr(ctx, r),
-            ArrayBranch::Literals(vals) => lower_literal_vec(ctx, vals),
+        let expr = match branches.pop().unwrap() {
+            ArrayBranch::Any => lower_unconstrained_array(ctx)?,
+            ArrayBranch::Schema(obj) => lower_array_type(ctx, obj)?,
+            ArrayBranch::Ref(r) => lower_ref_expr(ctx, r)?,
+            ArrayBranch::Literals(vals) => lower_literal_vec(ctx, vals)?,
         };
+        return Ok(expr.map(|e| (e, None)));
     }
     if branches.iter().all(|b| matches!(b, ArrayBranch::Any)) {
         // Every array matches >= 2 unconstrained branches -> exact XOR is empty.
@@ -608,7 +643,8 @@ fn resolve_array_one_of(
             })
             .collect();
         let survivors = xor_literal_sets(sets);
-        return lower_literal_vec(ctx, survivors);
+        return Ok(lower_literal_vec(ctx, survivors)?
+            .map(|e| (e, Some(UnionDisambiguationKind::LiteralXor))));
     }
     Err(CompileError::InvalidJsonSchema(
         "overlapping non-regular array branches inside 'oneOf' are not provably disjoint".into(),
@@ -618,17 +654,18 @@ fn resolve_array_one_of(
 fn resolve_object_one_of(
     ctx: &mut SchemaCtx<'_>,
     mut branches: Vec<ObjectBranch<'_>>,
-) -> Result<Option<IrExpr>, CompileError> {
+) -> Result<Option<(IrExpr, Option<UnionDisambiguationKind>)>, CompileError> {
     if branches.is_empty() {
         return Ok(None);
     }
     if branches.len() == 1 {
-        return match branches.pop().unwrap() {
-            ObjectBranch::Any => lower_unconstrained_object(ctx),
-            ObjectBranch::Schema(obj) => lower_object_type(ctx, obj),
-            ObjectBranch::Ref(r) => lower_ref_expr(ctx, r),
-            ObjectBranch::Literals(vals) => lower_literal_vec(ctx, vals),
+        let expr = match branches.pop().unwrap() {
+            ObjectBranch::Any => lower_unconstrained_object(ctx)?,
+            ObjectBranch::Schema(obj) => lower_object_type(ctx, obj)?,
+            ObjectBranch::Ref(r) => lower_ref_expr(ctx, r)?,
+            ObjectBranch::Literals(vals) => lower_literal_vec(ctx, vals)?,
         };
+        return Ok(expr.map(|e| (e, None)));
     }
     if branches.iter().all(|b| matches!(b, ObjectBranch::Any)) {
         // Every object matches >= 2 unconstrained branches -> exact XOR is empty.
@@ -646,7 +683,8 @@ fn resolve_object_one_of(
             })
             .collect();
         let survivors = xor_literal_sets(sets);
-        return lower_literal_vec(ctx, survivors);
+        return Ok(lower_literal_vec(ctx, survivors)?
+            .map(|e| (e, Some(UnionDisambiguationKind::LiteralXor))));
     }
 
     // Extract comparable object descriptors for pairwise value-canonical disjointness proof.
@@ -671,15 +709,29 @@ fn resolve_object_one_of(
         }
     }
 
+    let mut saw_tagged = false;
+    let mut saw_key_incompat = false;
     for i in 0..descriptors.len() {
         for j in (i + 1)..descriptors.len() {
-            if !objects_provably_disjoint(ctx, &descriptors[i], &descriptors[j])? {
-                return Err(CompileError::InvalidJsonSchema(
-                    "oneOf object branches are not provably disjoint (no disjoint required discriminator or key incompatibility)".into(),
-                ));
+            match objects_provably_disjoint(ctx, &descriptors[i], &descriptors[j])? {
+                Some(UnionDisambiguationKind::TaggedDiscriminator) => saw_tagged = true,
+                Some(UnionDisambiguationKind::KeyIncompatibility) => saw_key_incompat = true,
+                Some(_) => {}
+                None => {
+                    return Err(CompileError::InvalidJsonSchema(
+                        "oneOf object branches are not provably disjoint (no disjoint required discriminator or key incompatibility)".into(),
+                    ));
+                }
             }
         }
     }
+    let proof_mode = if saw_tagged {
+        Some(UnionDisambiguationKind::TaggedDiscriminator)
+    } else if saw_key_incompat {
+        Some(UnionDisambiguationKind::KeyIncompatibility)
+    } else {
+        None
+    };
 
     let mut alts = Vec::with_capacity(branches.len());
     for br in branches {
@@ -695,11 +747,12 @@ fn resolve_object_one_of(
     if alts.is_empty() {
         return Ok(None);
     }
-    Ok(Some(if alts.len() == 1 {
+    let expr = if alts.len() == 1 {
         alts.pop().unwrap()
     } else {
         IrExpr::Alt(alts)
-    }))
+    };
+    Ok(Some((expr, proof_mode)))
 }
 
 fn xor_literal_sets(sets: Vec<Vec<Value>>) -> Vec<Value> {
@@ -963,18 +1016,7 @@ fn objects_provably_disjoint(
     ctx: &mut SchemaCtx<'_>,
     a: &ObjectDescriptor<'_>,
     b: &ObjectDescriptor<'_>,
-) -> Result<bool, CompileError> {
-    // (b) Key-incompatibility: A requires K while B forbids K, or symmetrically.
-    for &k in &a.required {
-        if b.forbids_key(k) {
-            return Ok(true);
-        }
-    }
-    for &k in &b.required {
-        if a.forbids_key(k) {
-            return Ok(true);
-        }
-    }
+) -> Result<Option<UnionDisambiguationKind>, CompileError> {
     // (a) Common required discriminator key with disjoint value-canonical domains.
     for &k in &a.required {
         if !b.required.contains(&k) {
@@ -983,8 +1025,19 @@ fn objects_provably_disjoint(
         let dom_a = extract_value_domain(ctx, a.prop_schema(k))?;
         let dom_b = extract_value_domain(ctx, b.prop_schema(k))?;
         if dom_a.is_disjoint(&dom_b, ctx)? {
-            return Ok(true);
+            return Ok(Some(UnionDisambiguationKind::TaggedDiscriminator));
         }
     }
-    Ok(false)
+    // (b) Key-incompatibility: A requires K while B forbids K, or symmetrically.
+    for &k in &a.required {
+        if b.forbids_key(k) {
+            return Ok(Some(UnionDisambiguationKind::KeyIncompatibility));
+        }
+    }
+    for &k in &b.required {
+        if a.forbids_key(k) {
+            return Ok(Some(UnionDisambiguationKind::KeyIncompatibility));
+        }
+    }
+    Ok(None)
 }

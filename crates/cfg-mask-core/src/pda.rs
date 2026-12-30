@@ -4,6 +4,10 @@ use crate::cache::{deserialize_cache, serialize_cache, serialize_cache_checked};
 use crate::cfgm::{
     deserialize_cfgm_with_vocab_and_budget, serialize_cfgm, DEFAULT_MAX_CFGM_DECODED_BYTES,
 };
+use crate::diagnostics::{
+    compute_grammar_diagnostics, state_allowed_token_sample, state_diagnostics_snapshot,
+    AllowedTokenSample, GrammarDiagnostics, SchemaLoweringStats, StateDiagnostics,
+};
 use crate::ebnf::parse_ebnf;
 use crate::errors::{CacheError, CompileError, StepError};
 use crate::ir::GrammarIr;
@@ -99,6 +103,15 @@ impl CompiledGrammar {
         lim: CompileLimits,
     ) -> Result<Self, CompileError> {
         crate::json_schema::compile_json_schema_str(schema, vocab, lim)
+    }
+
+    /// Compile a JSON Schema Draft 2020-12 string and return lowering statistics for diagnostics.
+    pub fn compile_json_schema_with_stats(
+        schema: &str,
+        vocab: &VocabIndex,
+        lim: CompileLimits,
+    ) -> Result<(Self, SchemaLoweringStats), CompileError> {
+        crate::json_schema::compile_json_schema_with_stats(schema, vocab, lim)
     }
 
     pub(crate) fn from_ir(
@@ -328,6 +341,25 @@ impl CompiledGrammar {
         self.bitset_stride_u64
     }
 
+    /// Return static structural diagnostics over this compiled PDA and bitset table.
+    pub fn diagnostics(&self) -> GrammarDiagnostics {
+        compute_grammar_diagnostics(self, None)
+    }
+
+    /// Return static structural diagnostics attached with optional JSON Schema lowering stats.
+    pub fn diagnostics_with_schema_stats(
+        &self,
+        stats: Option<SchemaLoweringStats>,
+    ) -> GrammarDiagnostics {
+        compute_grammar_diagnostics(self, stats)
+    }
+
+    /// Borrow the raw byte sequence for `token_id` embedded in this compiled grammar.
+    #[inline]
+    pub fn token_bytes(&self, token_id: u32) -> Option<&[u8]> {
+        ((token_id as usize) < self.vocab_size).then(|| self.token_bytes_raw(token_id))
+    }
+
     #[inline]
     pub(crate) fn token_bytes_raw(&self, token_id: u32) -> &[u8] {
         let i = token_id as usize;
@@ -485,6 +517,33 @@ impl MaskState<'_> {
         self.terminated
     }
 
+    #[inline]
+    pub fn active_config_count(&self) -> usize {
+        self.configs.len()
+    }
+
+    #[inline]
+    pub fn max_active_stack_depth(&self) -> usize {
+        self.configs
+            .iter()
+            .map(|c| c.stack.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn can_accept_eos(&self) -> bool {
+        !self.terminated && self.configs.iter().any(|c| c.state == ROOT_DONE)
+    }
+
+    pub fn allowed_token_sample(&self, limit: usize) -> Vec<AllowedTokenSample> {
+        state_allowed_token_sample(self.grammar, &self.configs, self.terminated, limit).1
+    }
+
+    pub fn diagnostics_snapshot(&self, sample_limit: usize) -> StateDiagnostics {
+        state_diagnostics_snapshot(self.grammar, &self.configs, self.terminated, sample_limit)
+    }
+
     /// Capture an O(1) persistent snapshot (1 atomic refcount increment, zero heap allocation).
     #[inline]
     pub fn snapshot(&self) -> MaskSnapshot {
@@ -606,6 +665,33 @@ impl OwnedMaskState {
     #[inline]
     pub fn is_terminated(&self) -> bool {
         self.terminated
+    }
+
+    #[inline]
+    pub fn active_config_count(&self) -> usize {
+        self.configs.len()
+    }
+
+    #[inline]
+    pub fn max_active_stack_depth(&self) -> usize {
+        self.configs
+            .iter()
+            .map(|c| c.stack.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn can_accept_eos(&self) -> bool {
+        !self.terminated && self.configs.iter().any(|c| c.state == ROOT_DONE)
+    }
+
+    pub fn allowed_token_sample(&self, limit: usize) -> Vec<AllowedTokenSample> {
+        state_allowed_token_sample(&self.grammar, &self.configs, self.terminated, limit).1
+    }
+
+    pub fn diagnostics_snapshot(&self, sample_limit: usize) -> StateDiagnostics {
+        state_diagnostics_snapshot(&self.grammar, &self.configs, self.terminated, sample_limit)
     }
 
     #[inline]
