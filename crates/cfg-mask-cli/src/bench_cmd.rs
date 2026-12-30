@@ -1,6 +1,6 @@
-//! Benchmark and conformance subcommand execution for `cfg-token-mask`.
+//! Benchmark subcommand execution with optional speculative metrics and `--max-p50-us` latency guard.
 
-use cfg_mask_core::{CompileLimits, CompiledGrammar, VocabIndex};
+use cfg_mask_core::{CompileLimits, CompiledGrammar, SpeculativeNode, SpeculativeTree, VocabIndex};
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -43,6 +43,123 @@ fn percentile_ns(sorted: &[u64], num: usize, den: usize) -> f64 {
     sorted[idx] as f64 / 1_000.0
 }
 
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn measure_speculative_block(vocab: &VocabIndex, grammar: &CompiledGrammar) -> Value {
+    let mut st = grammar.new_state();
+    let v = vocab.vocab_size();
+    let open_tid = (0..v as u32)
+        .find(|&t| vocab.token_bytes(t) == Some(b"{\"id\":"))
+        .or_else(|| (0..v as u32).find(|&t| vocab.token_bytes(t) == Some(b"{")))
+        .unwrap_or(1);
+    let _ = st.advance_token(open_tid);
+    let base_snap = st.snapshot();
+
+    let iters = 200usize;
+    let mut snap_ns = Vec::with_capacity(iters);
+    let mut batch_ns = Vec::with_capacity(iters);
+    let mut tree_ns = Vec::with_capacity(iters);
+
+    for _ in 0..32 {
+        let s = st.snapshot();
+        let _ = st.restore(&s);
+    }
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let s = st.snapshot();
+        let _ = st.restore(&s);
+        snap_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+
+    let find_byte = |b: u8| -> u32 {
+        (0..v as u32)
+            .find(|&t| vocab.token_bytes(t) == Some(&[b]))
+            .unwrap_or(1)
+    };
+    let batch_k8 = [
+        find_byte(b'1'),
+        find_byte(b'2'),
+        find_byte(b'3'),
+        find_byte(b','),
+        find_byte(b'"'),
+        find_byte(b'o'),
+        find_byte(b'k'),
+        find_byte(b'"'),
+    ];
+    for _ in 0..iters {
+        let _ = st.restore(&base_snap);
+        let t0 = Instant::now();
+        let _ = st.accept_batch(&batch_k8);
+        batch_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+    let _ = st.restore(&base_snap);
+
+    let tree_m8 = SpeculativeTree::new(vec![
+        SpeculativeNode {
+            parent: None,
+            token_id: None,
+        },
+        SpeculativeNode {
+            parent: Some(0),
+            token_id: Some(find_byte(b'1')),
+        },
+        SpeculativeNode {
+            parent: Some(0),
+            token_id: Some(find_byte(b'2')),
+        },
+        SpeculativeNode {
+            parent: Some(1),
+            token_id: Some(find_byte(b'0')),
+        },
+        SpeculativeNode {
+            parent: Some(1),
+            token_id: Some(find_byte(b',')),
+        },
+        SpeculativeNode {
+            parent: Some(2),
+            token_id: Some(find_byte(b'5')),
+        },
+        SpeculativeNode {
+            parent: Some(3),
+            token_id: Some(find_byte(b',')),
+        },
+        SpeculativeNode {
+            parent: Some(5),
+            token_id: Some(find_byte(b',')),
+        },
+    ])
+    .expect("valid speculative benchmark tree");
+    let mut tree_words = vec![0u64; tree_m8.len() * grammar.bitset_stride_u64()];
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let _ = st.mask_speculative_tree_into(&tree_m8, &mut tree_words);
+        tree_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+
+    snap_ns.sort_unstable();
+    batch_ns.sort_unstable();
+    tree_ns.sort_unstable();
+
+    json!({
+        "iterations": iters,
+        "snapshot_restore_o1_us": {
+            "p50": round2(percentile_ns(&snap_ns, 50, 100)),
+            "p99": round2(percentile_ns(&snap_ns, 99, 100)),
+        },
+        "accept_batch_k8_us": {
+            "p50": round2(percentile_ns(&batch_ns, 50, 100)),
+            "p99": round2(percentile_ns(&batch_ns, 99, 100)),
+        },
+        "mask_speculative_tree_m8_us": {
+            "p50": round2(percentile_ns(&tree_ns, 50, 100)),
+            "p99": round2(percentile_ns(&tree_ns, 99, 100)),
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_bench(
     vocab: &VocabIndex,
     schema: Option<&str>,
@@ -50,6 +167,8 @@ pub(crate) fn run_bench(
     steps: usize,
     seed: u64,
     emit_json: bool,
+    speculative: bool,
+    max_p50_us: Option<f64>,
     lim: CompileLimits,
 ) -> Result<i32, (i32, String)> {
     let t_comp = Instant::now();
@@ -90,6 +209,7 @@ pub(crate) fn run_bench(
     // Warmup 128 steps
     for _ in 0..128 {
         state.write_valid_bitmask(&mut bitmask);
+        state.apply_logit_mask_f32(&mut logits);
     }
 
     for _ in 0..steps.max(1) {
@@ -153,29 +273,40 @@ pub(crate) fn run_bench(
     mask_f32_ns.sort_unstable();
     step_total_ns.sort_unstable();
 
-    let report = json!({
+    let mask_f32_p50 = percentile_ns(&mask_f32_ns, 50, 100);
+    let latency_guard_passed = max_p50_us.map(|limit| mask_f32_p50 <= limit);
+    let spec_block = speculative.then(|| measure_speculative_block(vocab, &grammar));
+
+    let mut report = json!({
         "vocab_size": v,
         "num_pda_states": grammar.num_pda_states(),
         "steps": steps,
         "seed": seed,
-        "compile_ms": (compile_ms * 100.0).round() / 100.0,
+        "compile_ms": round2(compile_ms),
         "write_valid_bitmask_us": {
-            "p50": (percentile_ns(&bitmask_ns, 50, 100) * 100.0).round() / 100.0,
-            "p95": (percentile_ns(&bitmask_ns, 95, 100) * 100.0).round() / 100.0,
-            "p99": (percentile_ns(&bitmask_ns, 99, 100) * 100.0).round() / 100.0,
+            "p50": round2(percentile_ns(&bitmask_ns, 50, 100)),
+            "p95": round2(percentile_ns(&bitmask_ns, 95, 100)),
+            "p99": round2(percentile_ns(&bitmask_ns, 99, 100)),
         },
         "apply_logit_mask_f32_us": {
-            "p50": (percentile_ns(&mask_f32_ns, 50, 100) * 100.0).round() / 100.0,
-            "p95": (percentile_ns(&mask_f32_ns, 95, 100) * 100.0).round() / 100.0,
-            "p99": (percentile_ns(&mask_f32_ns, 99, 100) * 100.0).round() / 100.0,
+            "p50": round2(mask_f32_p50),
+            "p95": round2(percentile_ns(&mask_f32_ns, 95, 100)),
+            "p99": round2(percentile_ns(&mask_f32_ns, 99, 100)),
         },
         "bitmask_plus_advance_us": {
-            "p50": (percentile_ns(&step_total_ns, 50, 100) * 100.0).round() / 100.0,
-            "p99": (percentile_ns(&step_total_ns, 99, 100) * 100.0).round() / 100.0,
+            "p50": round2(percentile_ns(&step_total_ns, 50, 100)),
+            "p99": round2(percentile_ns(&step_total_ns, 99, 100)),
         },
         "completed_traces": completed_traces,
         "invalid_json_traces": invalid_json,
     });
+    if let Some(sb) = &spec_block {
+        report["speculative"] = sb.clone();
+    }
+    if let (Some(limit), Some(ok)) = (max_p50_us, latency_guard_passed) {
+        report["max_p50_us"] = json!(limit);
+        report["latency_guard_passed"] = json!(ok);
+    }
 
     if emit_json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -187,11 +318,70 @@ pub(crate) fn run_bench(
             compile_ms,
             percentile_ns(&bitmask_ns, 50, 100),
             percentile_ns(&bitmask_ns, 99, 100),
-            percentile_ns(&mask_f32_ns, 50, 100),
+            mask_f32_p50,
             percentile_ns(&mask_f32_ns, 99, 100),
             completed_traces,
             invalid_json,
         );
+        if let Some(sb) = &spec_block {
+            println!(
+                "speculative: snapshot_restore p50={}us | accept_batch_k8 p50={}us | tree_m8 p50={}us",
+                sb["snapshot_restore_o1_us"]["p50"],
+                sb["accept_batch_k8_us"]["p50"],
+                sb["mask_speculative_tree_m8_us"]["p50"],
+            );
+        }
     }
-    Ok(if invalid_json == 0 { 0 } else { 1 })
+
+    if invalid_json != 0 {
+        return Ok(1);
+    }
+    if let Some(limit) = max_p50_us {
+        if mask_f32_p50 > limit {
+            eprintln!(
+                "error: apply_logit_mask_f32 p50 {:.2} us exceeded --max-p50-us {:.2} us",
+                mask_f32_p50, limit
+            );
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_bench;
+    use cfg_mask_core::{CompileLimits, VocabIndex};
+
+    #[test]
+    fn max_p50_us_guard_rejects_impossible_threshold_and_accepts_generous_bound() {
+        let vocab = VocabIndex::synthetic_bpe(512).unwrap();
+        let rc_fail = run_bench(
+            &vocab,
+            None,
+            None,
+            100,
+            42,
+            false,
+            true,
+            Some(0.0001),
+            CompileLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(rc_fail, 1);
+
+        let rc_ok = run_bench(
+            &vocab,
+            None,
+            None,
+            100,
+            42,
+            false,
+            true,
+            Some(10_000.0),
+            CompileLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(rc_ok, 0);
+    }
 }

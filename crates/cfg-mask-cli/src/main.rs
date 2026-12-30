@@ -63,7 +63,7 @@ fn print_help() {
            cfg-token-mask explain [--vocab <tokenizer.json> | --synthetic-vocab <N>] (--schema <s.json> | --ebnf <g.ebnf> | --cache <c.cfgm|c.ctmk>) [--top-tokens <K>] [--max-decoded-bytes <B>] [--json]\n  \
            cfg-token-mask trace   [--vocab <tokenizer.json> | --synthetic-vocab <N>] (--schema <s.json> | --ebnf <g.ebnf> | --cache <c.cfgm|c.ctmk>) (--input <file|-> | --tokens <id,...>) [--stream | --json | --verbose] [--top-tokens <K>] [--max-decoded-bytes <B>]\n  \
            cfg-token-mask conformance --suite <suite.json> [--json]\n  \
-           cfg-token-mask bench   (--vocab <tokenizer.json> | --synthetic-vocab <N>) [--schema <s.json> | --ebnf <g.ebnf>] [--steps <N>] [--seed <S>] [--json]",
+           cfg-token-mask bench   (--vocab <tokenizer.json> | --synthetic-vocab <N>) [--schema <s.json> | --ebnf <g.ebnf>] [--steps <N>] [--seed <S>] [--speculative] [--max-p50-us <FLOAT>] [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -408,7 +408,8 @@ fn cmd_conformance(args: &[String]) -> Result<i32, (i32, String)> {
 
 fn cmd_bench(args: &[String]) -> Result<i32, (i32, String)> {
     let (mut vocab_p, mut synth, mut schema_p, mut ebnf_p) = (None, None, None, None);
-    let (mut steps, mut seed, mut emit_json) = (10_000usize, 42u64, false);
+    let (mut steps, mut seed, mut emit_json, mut speculative) = (10_000usize, 42u64, false, false);
+    let mut max_p50_us: Option<f64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -440,6 +441,19 @@ fn cmd_bench(args: &[String]) -> Result<i32, (i32, String)> {
                     .parse()
                     .map_err(|_| (2, "bad seed".into()))?;
             }
+            "--max-p50-us" => {
+                i += 1;
+                let v: f64 = args
+                    .get(i)
+                    .ok_or((2, "missing value for --max-p50-us".into()))?
+                    .parse()
+                    .map_err(|_| (2, "invalid float for --max-p50-us".into()))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err((2, "--max-p50-us must be a finite positive float".into()));
+                }
+                max_p50_us = Some(v);
+            }
+            "--speculative" => speculative = true,
             "--json" => emit_json = true,
             flag => return Err((2, format!("unknown flag '{flag}'"))),
         }
@@ -459,6 +473,8 @@ fn cmd_bench(args: &[String]) -> Result<i32, (i32, String)> {
         steps,
         seed,
         emit_json,
+        speculative,
+        max_p50_us,
         CompileLimits::default(),
     )
 }

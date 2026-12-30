@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "cfg-token-mask"
-version = "0.1.0"
+version = "0.2.0"
 description = "Sub-35us pushdown JSON-Schema and EBNF token-mask compiler"
 requires-python = ">=3.10"
 license = { text = "MIT" }

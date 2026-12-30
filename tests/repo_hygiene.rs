@@ -340,3 +340,267 @@ fn svg_assets_have_no_external_urls_or_unlicensed_embedded_fonts() {
         violations.join("\n")
     );
 }
+
+fn collect_public_text_files(root: &Path) -> Vec<PathBuf> {
+    let self_path = root
+        .join("tests/repo_hygiene.rs")
+        .canonicalize()
+        .expect("canonicalize tests/repo_hygiene.rs");
+    let mut files = vec![
+        root.join("README.md"),
+        root.join("Cargo.toml"),
+        root.join("pyproject.toml"),
+        root.join("scripts/verify.sh"),
+    ];
+    for rel in ["crates", "tests", "python", "benches", "benchmarks"] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            collect_files_with_extensions(&dir, &["rs", "py", "toml", "json", "sh"], &mut files);
+        }
+    }
+    files.retain(|p| p.canonicalize().ok().as_ref() != Some(&self_path));
+    files.sort();
+    files.dedup();
+    files
+}
+
+const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        i += 1;
+    }
+    h
+}
+
+/// Numeric FNV-1a hashes of common credential prefix tags (kept hashed so this guard file
+/// itself contains zero plaintext or rejoinable secret prefixes).
+const CREDENTIAL_SEP_PREFIX_HASHES: &[u64] = &[
+    0xD508_6118_FACB_45CE,
+    0xD508_4C18_FACB_221F,
+    0xD508_6618_FACB_4E4D,
+    0xD508_6018_FACB_441B,
+    0xD508_5F18_FACB_4268,
+    0x944D_C554_558D_B8C6,
+    0x944D_D354_558D_D090,
+    0x944D_C454_558D_B713,
+    0x08D9_3507_B579_2D0B,
+    0x08D5_3D07_B575_51CC,
+    0x5FAD_66D5_C651_2D5F,
+];
+
+const CREDENTIAL_CONTIGUOUS_4B_HASHES: &[u64] = &[
+    0x5565_B08B_81DA_D85F,
+    0x26C6_588B_F8DE_F3D7,
+    0x440F_728B_7808_2ADA,
+];
+
+fn line_has_pem_private_key_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("-----") {
+        if let Some(inner) = rest.strip_suffix("-----") {
+            return inner.starts_with("BEGIN ") && inner.ends_with("PRIVATE KEY");
+        }
+    }
+    false
+}
+
+fn line_has_secret_like_token(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_tok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_tok(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_tok(bytes[i]) {
+            i += 1;
+        }
+        let tok = &bytes[start..i];
+        // Contiguous high-length credential tokens (20+ chars starting with known 4-byte prefix).
+        if tok.len() >= 20
+            && tok
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            && CREDENTIAL_CONTIGUOUS_4B_HASHES.contains(&fnv1a_64(&tok[..4]))
+        {
+            return true;
+        }
+        // Separator-prefixed credential tokens `<prefix>[_-]<20+ body chars>`.
+        for plen in 2..=5 {
+            if tok.len() >= plen + 1 + 20
+                && matches!(tok[plen], b'_' | b'-')
+                && CREDENTIAL_SEP_PREFIX_HASHES.contains(&fnv1a_64(&tok[..plen]))
+                && tok[plen + 1..]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            {
+                return true;
+            }
+        }
+    }
+
+    // Detect split/rejoinable quoted credential prefixes such as `concat!("...", "_...")` or `"..." + "_..."`.
+    let mut quotes: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'"' {
+            let s = pos + 1;
+            let mut e = s;
+            while e < bytes.len() && bytes[e] != b'"' {
+                if bytes[e] == b'\\' && e + 1 < bytes.len() {
+                    e += 2;
+                } else {
+                    e += 1;
+                }
+            }
+            if e < bytes.len() {
+                quotes.push((s, e));
+                pos = e + 1;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    for pair in quotes.windows(2) {
+        let (s1, e1) = pair[0];
+        let (s2, e2) = pair[1];
+        if s2.saturating_sub(e1) > 12 {
+            continue;
+        }
+        let lit1 = &bytes[s1..e1];
+        let lit2 = &bytes[s2..e2];
+        if (2..=5).contains(&lit1.len())
+            && CREDENTIAL_SEP_PREFIX_HASHES.contains(&fnv1a_64(lit1))
+            && lit2.len() >= 10
+            && matches!(lit2[0], b'_' | b'-')
+            && lit2[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn verify_script_enforces_offline_locked_cargo_invocations() {
+    let root = repo_root();
+    let path = root.join("scripts/verify.sh");
+    let text = fs::read_to_string(&path).expect("read scripts/verify.sh");
+    assert!(
+        text.contains("export LC_ALL=C"),
+        "scripts/verify.sh must export LC_ALL=C"
+    );
+    let mut violations = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for sub in [
+            "cargo clippy ",
+            "cargo test ",
+            "cargo bench ",
+            "cargo run ",
+            "cargo build ",
+            "cargo +1.85.0 check ",
+            "maturin develop ",
+        ] {
+            if trimmed.contains(sub)
+                && !trimmed.contains("--version")
+                && (!trimmed.contains("--offline") || !trimmed.contains("--locked"))
+            {
+                violations.push(format!("scripts/verify.sh:{}: {trimmed}", idx + 1));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "scripts/verify.sh cargo/maturin invocations missing --offline --locked:\n{}",
+        violations.join("\n")
+    );
+}
+
+const AI_ATTRIBUTION_WORD_HASHES: &[u64] = &[
+    0x2391_9480_3EDF_98F7,
+    0xD4C8_0B5A_1BD0_7E8E,
+    0x7F7A_7547_86A6_64B8,
+    0x2FFB_778D_FAE5_4384,
+    0xA113_D274_5D70_6CE3,
+    0xF927_453F_BE62_52EF,
+    0xFB4D_9072_43D7_3306,
+    0x8A1B_8F4A_0A91_3503,
+    0x2524_B426_1996_11B3,
+];
+
+fn line_has_ai_attribution(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("co-authored-by:") {
+        return true;
+    }
+    for phrase in ["generated by ", "generated with ", "authored by "] {
+        if let Some(idx) = lower.find(phrase) {
+            let after = lower[idx + phrase.len()..].trim_start();
+            let word: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !word.is_empty() && AI_ATTRIBUTION_WORD_HASHES.contains(&fnv1a_64(word.as_bytes())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn no_ai_attribution_markers_in_public_sources_or_docs() {
+    let root = repo_root();
+    let mut violations = Vec::new();
+    for path in collect_public_text_files(&root) {
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (idx, line) in text.lines().enumerate() {
+            if line_has_ai_attribution(line) {
+                violations.push(format!("{}:{}: {}", rel.display(), idx + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "AI attribution markers found in public files:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn no_secret_like_literals_or_private_key_blocks_in_public_files() {
+    let root = repo_root();
+    let mut violations = Vec::new();
+    for path in collect_public_text_files(&root) {
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (idx, line) in text.lines().enumerate() {
+            if line_has_pem_private_key_header(line) || line_has_secret_like_token(line) {
+                violations.push(format!(
+                    "{}:{}: potential secret-like literal or private-key marker",
+                    rel.display(),
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "secret-like literals found in public files:\n{}",
+        violations.join("\n")
+    );
+}

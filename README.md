@@ -1,6 +1,6 @@
 # cfg-token-mask
 
-Pushdown JSON-Schema (Draft 2020-12) and EBNF token-mask compiler over byte-level BPE vocabularies in Rust and Python (`PyO3` `abi3-py310`), delivering **5.23 µs p50** in-place `f32` logit masking at `V = 128,000` on CPU with zero C++, LLVM, or `torch` build dependencies.
+Pushdown JSON-Schema (Draft 2020-12) and EBNF token-mask compiler over byte-level BPE vocabularies in Rust and Python (`PyO3` `abi3-py310`), delivering **5.46 µs p50** in-place `f32` logit masking and **0.04 µs p50** O(1) persistent snapshots at `V = 128,000` on CPU with zero C++, LLVM, or `torch` build dependencies.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/cfg-token-mask-plate-dark.svg">
@@ -26,35 +26,44 @@ Three engineering bottlenecks break straightforward implementations:
   - *Full `2^K` key-order subsets on wide objects:* Tracking arbitrary key permutations via bitmask subsets (`2^K` states) passes the 23 Draft 2020-12 positive/negative conformance vectors (`tests/fixtures/json_schema_draft2020_12.json`) cleanly up to `K = 10` properties, but blows up past `K > 10` and duplicates inline pattern DFAs if sub-rules are not shared. `cfg-token-mask` uses shared `RuleRef` property sub-rules with exact arbitrary-order subsets for `K <= 10` and switches to `O(K)` declaration-order lowering for `K > 10`.
   - *Unconditional stack-scratch bitmask copies:* Copying `16 KiB–32 KiB` bitmasks onto a stack buffer before `apply_logit_mask_f32` doubled L1 traffic on unambiguous states. Fast-pathing single-configuration states directly over the precomputed `[u64]` slice cut `128K` masking latency to `5.23 µs` p50.
 
-## Measured CPU Benchmarks
+## Measured CPU Benchmarks (v0.2.0)
 
-Recorded on a single `AMD Ryzen 7 9700X 8-Core Processor` (Linux x86_64, `rustc 1.100.1 --release`, `Python 3.12.3`, `NumPy 2.5.5`). End-to-end GPU decode throughput (`benchmarks/optional_gpu_decode.py`) is **not measured** on this host (no GPU required for local verification).
+Recorded on a single `AMD Ryzen 7 9700X 8-Core Processor` (16 threads, Linux x86_64, `rustc 1.100.1 --release --offline --locked`, `Python 3.12.3` stdlib PEP 3118 `array`/`memoryview`, recorded 1-min host load average `54.61–58.92` during measurement). End-to-end GPU decode throughput (`benchmarks/optional_gpu_decode.py`) is **not measured** on this host (no GPU required for local verification).
 
 | Operation | Vocab (`V`) | p50 (`µs`) | p95 (`µs`) | p99 (`µs`) | Conformance / Notes |
 |---|---:|---:|---:|---:|---|
-| `MaskState::write_valid_bitmask` | `32,000` | `0.58` | `2.01` | `3.26` | `10,000` steps (`seed=42`), `0` invalid JSON |
-| `MaskState::apply_logit_mask_f32` | `32,000` | `1.34` | `13.04` | `17.93` | In-place `128 KiB` `f32` scan |
-| **`MaskState::write_valid_bitmask`** | **`128,000`** | **`1.57`** | **`4.58`** | **`7.16`** | **`22.3x` under `35 µs` target (`16 KiB` `[u64]`)** |
-| **`MaskState::apply_logit_mask_f32`** | **`128,000`** | **`5.23`** | **`57.11`** | **`74.57`** | **`6.7x` under `35 µs` p50 target (`512 KiB` `f32`)** |
-| `PyO3 Matcher.mask_logits_inplace` | `128,000` | `5.76` | `17.04` | `56.01` | Zero-copy `Py_buffer` (`n = 2,000` iterations) |
-| `MaskState::write_valid_bitmask` | `256,000` | `2.10` | `6.03` | `10.63` | `32 KiB` packed `[u64]` bitset |
-| `MaskState::apply_logit_mask_f32` | `256,000` | `11.44` | `122.21` | `154.43` | In-place `1 MiB` `f32` scan |
-| Baseline: `numpy.where(mask, logits, -inf)` | `128,000` | `53.85` | — | `100.31` | Out-of-place (`n = 500` unloaded; `104.35 µs` p50 paired) |
+| `MaskState::write_valid_bitmask` | `32,000` | `0.29` | `0.70` | `0.96` | `10,000` steps (`seed=42`), `0` invalid JSON |
+| `MaskState::apply_logit_mask_f32` | `32,000` | `1.63` | `15.82` | `19.24` | In-place `128 KiB` `f32` scan |
+| **`MaskState::write_valid_bitmask`** | **`128,000`** | **`0.89`** | **`2.38`** | **`3.55`** | **`39.3x` under `35 µs` target (`16 KiB` `[u64]`)** |
+| **`MaskState::apply_logit_mask_f32`** | **`128,000`** | **`5.46`** | **`58.88`** | **`73.73`** | **`6.4x` under `35 µs` p50 target (`512 KiB` `f32`, guard PASS)** |
+| `MaskState::snapshot` + `restore` (O(1)) | `128,000` | `0.04` | — | `0.05` | Persistent `Arc` refcount + 32B `pda_fingerprint` check (`n = 200`) |
+| `MaskState::accept_batch` (`k = 8`) | `128,000` | `0.24` | — | `0.35` | 8-token draft verification (`n = 200`) |
+| `MaskState::mask_speculative_tree_into` (`M = 8`) | `128,000` | `1.49` | — | `1.94` | 8-node speculative tree bitmask table (`n = 200`) |
+| `PyO3 Matcher.mask_logits_inplace` (1-D) | `128,000` | `4.50` | `5.36` | `6.21` | Zero-copy `Py_buffer` (`n = 2,000` stdlib `array('f')`) |
+| `PyO3 apply_mask_batch` (`B = 4`, 2-D) | `128,000` | `19.83` | `24.40` | `90.90` | `4.96 µs/seq`, GIL-held zero-copy 2-D `memoryview` (`n = 500`) |
+| `PyO3 apply_mask_batch` (`B = 16`, 2-D) | `128,000` | `88.66` | `234.41` | `3101.23` | `5.54 µs/seq`, GIL-held zero-copy 2-D `memoryview` (`n = 200`) |
+| `PyO3 apply_mask_batch` (`B = 64`, 2-D) | `128,000` | `3877.10` | `7973.35` | `9637.97` | Parallel `std::thread::scope` (`n = 80`; tail reflects load avg `~55`) |
+| `MaskState::write_valid_bitmask` | `256,000` | `1.64` | `3.67` | `5.23` | `32 KiB` packed `[u64]` bitset |
+| `MaskState::apply_logit_mask_f32` | `256,000` | `11.59` | `121.80` | `153.01` | In-place `1 MiB` `f32` scan |
+| Baseline (v0.1): `numpy.where(mask, logits, -inf)` | `128,000` | `53.85` | — | `100.31` | Out-of-place (`n = 500` unloaded; `104.35 µs` p50 paired) |
 | Optional GPU decode (`optional_gpu_decode.py`) | `128,000` | not measured | not measured | not measured | Optional `12 GB` CUDA harness (`--dry-run-cpu` in local `scripts/verify.sh`) |
 
-Additional verified metrics:
+Additional verified metrics (v0.2.0, same host, load average `54.89–58.92`):
 
-- **Random walk soundness:** `50,000 / 50,000` seeded random constrained logit walks over a `128,000`-token synthetic BPE vocabulary (including split multi-byte UTF-8 and recursive `$defs`/`$ref` + `anyOf` + `pattern`) parsed via `serde_json` and validated against the source JSON Schema (`0` invalid emissions, `0` dead-ends).
-- **Criterion microbenchmarks (`cargo bench --bench step_latency`):** `write_valid_bitmask` median `0.061 µs` (`32K`), `1.167 µs` (`128K`), `0.426 µs` (`256K`); `apply_logit_mask_f32` median `6.297 µs` (`128K`); `CTMK\x01` cache load + full invariant validation `56.8 ms` (`128K`).
+- **Random walk & Draft 2020-12 soundness:** `50,000 / 50,000` seeded random constrained logit walks over a `128,000`-token synthetic BPE vocabulary (including split multi-byte UTF-8 and recursive `$defs`/`$ref` + `anyOf` + `pattern`), plus `2,000` randomized walks across 10 extended Draft 2020-12 numeric/string/value-canonical `oneOf` schemas verified by an independent exact-decimal semantic oracle and Python `jsonschema.Draft202012Validator` (`0` invalid emissions, `0` dead-ends).
+- **Criterion microbenchmarks (`cargo bench --offline --locked --bench step_latency`):**
+  - `token_mask_step`: `write_valid_bitmask` median `0.051 µs` (`32K`), `0.266 µs` (`128K`), `0.495 µs` (`256K`); `apply_logit_mask_f32` median `3.188 µs` (`32K`), `7.184 µs` (`128K`), `36.37 µs` (`256K`).
+  - `speculative_batch`: `snapshot_restore_o1` median `69.1 ns` (`32K`), `29.5 ns` (`128K`), `44.5 ns` (`256K`); `accept_batch_k8` median `0.442 µs` (`32K`), `0.231 µs` (`128K`), `0.239 µs` (`256K`); `mask_speculative_tree_m8` median `1.579 µs` (`32K`), `1.408 µs` (`128K`), `2.603 µs` (`256K`).
+  - Cold-start artifact loading (`128K` vs `503.92 ms` full schema compile): `.cfgm` v1 `from_cfgm_bytes_with_vocab` median **`6.31 ms`** (`0.92 ms` at `32K`, `10.52 ms` at `256K`), standalone `.cfgm` v1 `from_cfgm_bytes_standalone` (full validated `VocabIndex` + `CompiledGrammar` without `TrieBuilder` rebuild) median **`29.96 ms`** (`3.06 ms` at `32K`, `63.57 ms` at `256K`), and `CTMK\x01` `from_cache_bytes_128k` median **`7.40 ms`** (accelerated via shared slicing-by-8 Castagnoli CRC-32C).
 
 ### Reproduce Locally
 
-`./scripts/verify.sh` runs the complete offline Rust + PyO3 verification suite locally (formatting, clippy `-D warnings`, release tests including 50,000 128K BPE walks and `proptest`, benchmark smoke test, CLI Draft 2020-12 conformance, `maturin develop --release --locked`, `pytest`, and CPU dry-run decode). Pass `SKIP_PYTHON=1 ./scripts/verify.sh` for Rust-only checks, or `RUN_SECURITY_CHECKS=1 ./scripts/verify.sh` to add local offline `gitleaks` and `cargo-audit` scans.
+`./scripts/verify.sh` runs the complete offline Rust + PyO3 verification suite locally (`LC_ALL=C`, formatting, optional Rust `1.85.0` MSRV check when installed, clippy `-D warnings`, release tests including 50,000 128K BPE walks and `proptest`, Criterion smoke test, CLI Draft 2020-12 conformance, CLI `explain --json` smoke, CLI 128K `bench --speculative` with recorded host load average, offline Python ABI3 extension build via `maturin` or direct `cargo build --release --offline --locked -p cfg-mask-py`, `pytest`, and CPU dry-run decode). Pass `ENFORCE_LATENCY_GUARD=1 ./scripts/verify.sh` to enforce `--max-p50-us 35.0`, `SKIP_PYTHON=1 ./scripts/verify.sh` for Rust-only checks, or `RUN_SECURITY_CHECKS=1 ./scripts/verify.sh` when local offline `gitleaks` and `cargo-audit` binaries are installed.
 
 ```bash
-./scripts/verify.sh
-cargo run --release --locked -p cfg-mask-cli -- bench --synthetic-vocab 128000 --steps 10000 --seed 42 --json
-cargo bench --bench step_latency
+ENFORCE_LATENCY_GUARD=1 ./scripts/verify.sh
+cargo run --release --offline --locked -p cfg-mask-cli -- bench --synthetic-vocab 128000 --steps 10000 --seed 42 --speculative --max-p50-us 35.0 --json
+cargo bench --offline --locked --bench step_latency
 ```
 
 ## Quickstart
