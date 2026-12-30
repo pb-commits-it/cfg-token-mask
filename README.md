@@ -81,7 +81,20 @@ logits = np.zeros(vocab.vocab_size, dtype=np.float32)
 matcher.mask_logits_inplace(logits)  # Zero-copy PEP 3118 in-place -inf mask (also accepts CPU torch.float32.numpy())
 next_token = int(np.argmax(logits))
 reached_eos = matcher.advance_token(next_token)
+
+# O(1) snapshot/restore, batched draft verification, 2-D zero-copy batch masking, and .cfgm v1 persistence:
+snap = matcher.snapshot()
+batch_res = matcher.accept_batch([next_token])  # .accepted, .reached_eos, .first_error
+matcher.restore(snap)
+
+batch_logits = np.zeros((2, vocab.vocab_size), dtype=np.float32)
+cfg_token_mask.apply_mask_batch([matcher, grammar.new_matcher()], batch_logits)  # GIL-held disjoint row writes
+
+cfgm_bytes = grammar.to_cfgm_bytes(vocab)
+vocab2, grammar2 = cfg_token_mask.CompiledGrammar.from_cfgm_bytes(cfgm_bytes)
 ```
+
+- **GIL-held zero-copy 2-D safety contract:** `apply_mask_batch(matchers, float32_2d_buf)` validates homogeneous `vocab_size == V` across all matchers and holds the GIL from `PyObject_GetBuffer` through disjoint `std::thread::scope` row writes (capped at `min(cpus, B, 16)` above the measured parallel crossover `B >= 8 && B * V >= 2_097_152`, 4 MiB per worker) until `PyBuffer_Release`, with zero Python C-API calls inside worker threads. Read-only, Fortran/transposed, row/column-strided, unaligned, or wrong-rank/dtype buffers fail closed with `BufferError` or `ValueError`. `.cfgm` loaders expose optional `max_decoded_bytes` (default `256 MiB`) and release the GIL (`py.detach`) strictly over immutable byte buffers.
 
 ### Rust (`cfg-mask-core`)
 

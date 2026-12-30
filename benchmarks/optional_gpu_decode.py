@@ -2,21 +2,27 @@
 """Optional end-to-end host-pinned logit-masking decode benchmark.
 
 Zero GPU requirement for local verification: `--dry-run-cpu` exercises the exact PEP 3118 zero-copy
-`Matcher.mask_logits_inplace` host loop over `numpy.float32` without importing `torch`
-or touching any CUDA device. Passing `--cuda-model <model_id_or_path>` measures
-unconstrained vs constrained decode tok/s on an available CUDA GPU when explicitly run.
+`Matcher.mask_logits_inplace` host loop over `numpy.float32` (or stdlib `array('f')` when `numpy`
+is absent) without importing `torch` or touching any CUDA device. Passing
+`--cuda-model <model_id_or_path>` measures unconstrained vs constrained decode tok/s on an
+available CUDA GPU when explicitly run.
 """
 
 from __future__ import annotations
 
 import argparse
+import array
 import json
 import math
+import random
 import sys
 import time
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover - stdlib fallback when numpy is absent
+    np = None  # type: ignore
 
 import cfg_token_mask
 
@@ -58,44 +64,85 @@ def run_dry_cpu(vocab_size: int, steps: int, seed: int) -> dict[str, Any]:
     grammar = cfg_token_mask.CompiledGrammar.from_json_schema(DEFAULT_SCHEMA, vocab)
     matcher = grammar.new_matcher()
 
-    rng = np.random.default_rng(seed)
-    logits = np.empty(vocab.vocab_size, dtype=np.float32)
     mask_ns: list[int] = []
     trace = bytearray()
     trace_steps = 0
     completed = 0
     invalid_json = 0
 
-    for _ in range(32):
-        logits.fill(0.25)
-        matcher.mask_logits_inplace(logits)
+    if np is not None:
+        rng = np.random.default_rng(seed)
+        logits = np.empty(vocab.vocab_size, dtype=np.float32)
+        for _ in range(32):
+            logits.fill(0.25)
+            matcher.mask_logits_inplace(logits)
 
-    for _ in range(max(1, steps)):
-        logits[:] = rng.standard_normal(vocab.vocab_size, dtype=np.float32)
-        if trace_steps >= 28:
-            logits[0] += 15.0
+        for _ in range(max(1, steps)):
+            logits[:] = rng.standard_normal(vocab.vocab_size, dtype=np.float32)
+            if trace_steps >= 28:
+                logits[0] += 15.0
 
-        t0 = time.perf_counter_ns()
-        matcher.mask_logits_inplace(logits)
-        t1 = time.perf_counter_ns()
-        mask_ns.append(t1 - t0)
+            t0 = time.perf_counter_ns()
+            matcher.mask_logits_inplace(logits)
+            t1 = time.perf_counter_ns()
+            mask_ns.append(t1 - t0)
 
-        chosen = int(np.argmax(logits))
-        if not math.isfinite(float(logits[chosen])):
-            raise RuntimeError("matcher produced all -inf logits")
+            chosen = int(np.argmax(logits))
+            if not math.isfinite(float(logits[chosen])):
+                raise RuntimeError("matcher produced all -inf logits")
 
-        if matcher.advance_token(chosen):
-            completed += 1
-            try:
-                json.loads(trace.decode("utf-8"))
-            except Exception:
-                invalid_json += 1
-            trace.clear()
-            trace_steps = 0
-            matcher.reset()
-        else:
-            trace.extend(tokens[chosen])
-            trace_steps += 1
+            if matcher.advance_token(chosen):
+                completed += 1
+                try:
+                    json.loads(trace.decode("utf-8"))
+                except Exception:
+                    invalid_json += 1
+                trace.clear()
+                trace_steps = 0
+                matcher.reset()
+            else:
+                trace.extend(tokens[chosen])
+                trace_steps += 1
+    else:
+        py_rng = random.Random(seed)
+        v = vocab.vocab_size
+        base_logits = array.array("f", [-0.5] * v)
+        logits_arr = array.array("f", base_logits)
+        active_cap = min(257, v)
+
+        for _ in range(32):
+            logits_arr[:] = base_logits
+            matcher.mask_logits_inplace(logits_arr)
+
+        for _ in range(max(1, steps)):
+            logits_arr[:] = base_logits
+            for tid in range(active_cap):
+                logits_arr[tid] = py_rng.gauss(0.0, 1.0)
+            if trace_steps >= 28:
+                logits_arr[0] += 15.0
+
+            t0 = time.perf_counter_ns()
+            matcher.mask_logits_inplace(logits_arr)
+            t1 = time.perf_counter_ns()
+            mask_ns.append(t1 - t0)
+
+            best_val = max(logits_arr)
+            if not math.isfinite(best_val):
+                raise RuntimeError("matcher produced all -inf logits")
+            chosen = logits_arr.index(best_val)
+
+            if matcher.advance_token(chosen):
+                completed += 1
+                try:
+                    json.loads(trace.decode("utf-8"))
+                except Exception:
+                    invalid_json += 1
+                trace.clear()
+                trace_steps = 0
+                matcher.reset()
+            else:
+                trace.extend(tokens[chosen])
+                trace_steps += 1
 
     mask_ns.sort()
     return {
@@ -114,6 +161,8 @@ def run_dry_cpu(vocab_size: int, steps: int, seed: int) -> dict[str, Any]:
 
 
 def run_optional_cuda(model_id: str, steps: int) -> dict[str, Any]:
+    if np is None:
+        raise SystemExit("numpy is required for --cuda-model; use --dry-run-cpu without numpy")
     try:
         import torch  # type: ignore
         from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
