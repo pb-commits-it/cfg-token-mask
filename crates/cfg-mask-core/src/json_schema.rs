@@ -1,11 +1,16 @@
-//! JSON Schema Draft 2020-12 compiler (`$defs`/`$ref`, `anyOf`, `properties`, `required`, `minItems`, `pattern`).
+//! JSON Schema Draft 2020-12 compiler (`$defs`/`$ref`, value-canonical `oneOf`/`anyOf`,
+//! numeric bounds & `multipleOf`, bounded `pattern`/`minLength`/`maxLength`, `properties`, `required`, `minItems`).
 
-use crate::dfa::DEAD_STATE;
+use crate::dfa::{ByteDfa, DEAD_STATE};
 use crate::errors::CompileError;
 use crate::ir::{GrammarIr, IrExpr};
 use crate::json_dfa::{compile_constrained_json_string, compile_exact_json_key_dfa};
+use crate::json_numeric::{
+    compile_constrained_json_number, has_numeric_keywords, DecimalBound, NumericConstraints,
+};
 use crate::json_object::{build_array_expr, build_object_expr, PropSpec};
 use crate::json_primitives::{resolve_json_pointer, RefState, SchemaCtx};
+use crate::json_union::{lower_any_of, lower_one_of};
 use crate::pda::CompiledGrammar;
 use crate::trie::VocabIndex;
 use crate::CompileLimits;
@@ -51,7 +56,172 @@ pub fn compile_json_schema_str(
 
 const MAX_SCHEMA_DEPTH: usize = 128;
 
-fn lower_schema(ctx: &mut SchemaCtx<'_>, val: &Value) -> Result<Option<IrExpr>, CompileError> {
+/// Bitmask over JSON Schema Draft 2020-12 primitive types (`"number"` sets both `NUMBER | INTEGER`
+/// so bitwise intersection obeys `integer ∩ number = integer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TypeMask(u8);
+
+impl TypeMask {
+    pub const NULL: Self = Self(1 << 0);
+    pub const BOOLEAN: Self = Self(1 << 1);
+    pub const INTEGER: Self = Self(1 << 2);
+    pub const NUMBER: Self = Self((1 << 3) | (1 << 2));
+    pub const STRING: Self = Self(1 << 4);
+    pub const ARRAY: Self = Self(1 << 5);
+    pub const OBJECT: Self = Self(1 << 6);
+    pub const ALL: Self = Self(0x7F);
+
+    pub fn from_type_name(name: &str) -> Result<Self, CompileError> {
+        match name {
+            "null" => Ok(Self::NULL),
+            "boolean" => Ok(Self::BOOLEAN),
+            "integer" => Ok(Self::INTEGER),
+            "number" => Ok(Self::NUMBER),
+            "string" => Ok(Self::STRING),
+            "array" => Ok(Self::ARRAY),
+            "object" => Ok(Self::OBJECT),
+            other => Err(CompileError::InvalidJsonSchema(format!(
+                "unknown JSON Schema type '{other}'"
+            ))),
+        }
+    }
+
+    pub fn parse_opt(obj: &Map<String, Value>) -> Result<Option<Self>, CompileError> {
+        let Some(t) = obj.get("type") else {
+            return Ok(None);
+        };
+        match t {
+            Value::String(s) => Ok(Some(Self::from_type_name(s)?)),
+            Value::Array(arr) => {
+                let mut bits = 0u8;
+                for v in arr {
+                    let s = v.as_str().ok_or_else(|| {
+                        CompileError::InvalidJsonSchema("type array item must be string".into())
+                    })?;
+                    bits |= Self::from_type_name(s)?.0;
+                }
+                Ok(Some(Self(bits)))
+            }
+            _ => Err(CompileError::InvalidJsonSchema(
+                "invalid 'type' keyword".into(),
+            )),
+        }
+    }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn has_null(self) -> bool {
+        (self.0 & Self::NULL.0) != 0
+    }
+
+    #[inline]
+    pub fn has_boolean(self) -> bool {
+        (self.0 & Self::BOOLEAN.0) != 0
+    }
+
+    #[inline]
+    pub fn allows_all_numbers(self) -> bool {
+        (self.0 & (1 << 3)) != 0
+    }
+
+    #[inline]
+    pub fn allows_only_integers(self) -> bool {
+        !self.allows_all_numbers() && (self.0 & Self::INTEGER.0) != 0
+    }
+
+    #[inline]
+    pub fn has_string(self) -> bool {
+        (self.0 & Self::STRING.0) != 0
+    }
+
+    #[inline]
+    pub fn has_array(self) -> bool {
+        (self.0 & Self::ARRAY.0) != 0
+    }
+
+    #[inline]
+    pub fn has_object(self) -> bool {
+        (self.0 & Self::OBJECT.0) != 0
+    }
+
+    pub fn matches_value(self, v: &Value) -> Result<bool, CompileError> {
+        Ok(match v {
+            Value::Null => self.has_null(),
+            Value::Bool(_) => self.has_boolean(),
+            Value::Number(n) => {
+                if self.allows_all_numbers() {
+                    true
+                } else if self.allows_only_integers() {
+                    DecimalBound::from_json_number(n)?.is_integer()
+                } else {
+                    false
+                }
+            }
+            Value::String(_) => self.has_string(),
+            Value::Array(_) => self.has_array(),
+            Value::Object(_) => self.has_object(),
+        })
+    }
+
+    fn to_type_names(self) -> Vec<&'static str> {
+        if self == Self::ALL {
+            return vec!["any"];
+        }
+        let mut out = Vec::new();
+        if self.has_null() {
+            out.push("null");
+        }
+        if self.has_boolean() {
+            out.push("boolean");
+        }
+        if self.allows_all_numbers() {
+            out.push("number");
+        } else if self.allows_only_integers() {
+            out.push("integer");
+        }
+        if self.has_string() {
+            out.push("string");
+        }
+        if self.has_array() {
+            out.push("array");
+        }
+        if self.has_object() {
+            out.push("object");
+        }
+        out
+    }
+}
+
+pub(crate) fn has_string_keywords(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("pattern") || obj.contains_key("minLength") || obj.contains_key("maxLength")
+}
+
+pub(crate) fn has_array_keywords(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("items")
+        || obj.contains_key("prefixItems")
+        || obj.contains_key("minItems")
+        || obj.contains_key("maxItems")
+}
+
+pub(crate) fn has_object_keywords(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("properties")
+        || obj.contains_key("required")
+        || obj.contains_key("additionalProperties")
+}
+
+pub(crate) fn lower_schema(
+    ctx: &mut SchemaCtx<'_>,
+    val: &Value,
+) -> Result<Option<IrExpr>, CompileError> {
     if ctx.depth >= MAX_SCHEMA_DEPTH || ctx.depth >= ctx.lim.max_stack_depth as usize {
         return Err(CompileError::StackDepthLimitExceeded {
             limit: ctx.lim.max_stack_depth,
@@ -62,7 +232,39 @@ fn lower_schema(ctx: &mut SchemaCtx<'_>, val: &Value) -> Result<Option<IrExpr>, 
     let res = match val {
         Value::Bool(true) => Ok(Some(ctx.json_any()?)),
         Value::Bool(false) => Ok(None),
-        Value::Object(obj) => lower_schema_obj(ctx, obj),
+        Value::Object(obj) => lower_schema_obj(ctx, obj, None),
+        _ => Err(CompileError::InvalidJsonSchema(
+            "schema must be boolean or JSON object".into(),
+        )),
+    };
+    ctx.depth -= 1;
+    res
+}
+
+/// Lower `val` intersected with an outer sibling `type` mask (used when `type` appears alongside
+/// `anyOf` or `oneOf`). Fails closed on `$ref` branches and narrows `true` to `{"type": mask}`.
+pub(crate) fn lower_schema_with_type_mask(
+    ctx: &mut SchemaCtx<'_>,
+    val: &Value,
+    mask: TypeMask,
+) -> Result<Option<IrExpr>, CompileError> {
+    if mask.is_empty() {
+        return Ok(None);
+    }
+    if ctx.depth >= MAX_SCHEMA_DEPTH || ctx.depth >= ctx.lim.max_stack_depth as usize {
+        return Err(CompileError::StackDepthLimitExceeded {
+            limit: ctx.lim.max_stack_depth,
+        });
+    }
+    ctx.charge_ir(1)?;
+    ctx.depth += 1;
+    let res = match val {
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => {
+            let empty = Map::new();
+            lower_typed_mask(ctx, &empty, mask)
+        }
+        Value::Object(obj) => lower_schema_obj(ctx, obj, Some(mask)),
         _ => Err(CompileError::InvalidJsonSchema(
             "schema must be boolean or JSON object".into(),
         )),
@@ -85,6 +287,11 @@ const SUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
     "minLength",
     "maxLength",
     "pattern",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
     "anyOf",
     "oneOf",
     "$ref",
@@ -105,7 +312,7 @@ const METADATA_KEYWORDS: &[&str] = &[
     "deprecated",
 ];
 
-fn validate_object_keywords(obj: &Map<String, Value>) -> Result<(), CompileError> {
+pub(crate) fn validate_object_keywords(obj: &Map<String, Value>) -> Result<(), CompileError> {
     for k in obj.keys() {
         if !SUPPORTED_SCHEMA_KEYWORDS.contains(&k.as_str())
             && !METADATA_KEYWORDS.contains(&k.as_str())
@@ -124,9 +331,18 @@ fn validate_object_keywords(obj: &Map<String, Value>) -> Result<(), CompileError
             }
         }
     }
+    if obj.contains_key("anyOf") && obj.contains_key("oneOf") {
+        return Err(CompileError::InvalidJsonSchema(
+            "simultaneous 'anyOf' and 'oneOf' on the same schema object is not supported".into(),
+        ));
+    }
     if obj.contains_key("anyOf") || obj.contains_key("oneOf") {
         for k in obj.keys() {
-            if k != "anyOf" && k != "oneOf" && !METADATA_KEYWORDS.contains(&k.as_str()) {
+            if k != "anyOf"
+                && k != "oneOf"
+                && k != "type"
+                && !METADATA_KEYWORDS.contains(&k.as_str())
+            {
                 return Err(CompileError::InvalidJsonSchema(format!(
                     "sibling constraint '{k}' alongside 'anyOf'/'oneOf' is not supported"
                 )));
@@ -139,9 +355,19 @@ fn validate_object_keywords(obj: &Map<String, Value>) -> Result<(), CompileError
 fn lower_schema_obj(
     ctx: &mut SchemaCtx<'_>,
     obj: &Map<String, Value>,
+    outer_types: Option<TypeMask>,
 ) -> Result<Option<IrExpr>, CompileError> {
     validate_object_keywords(obj)?;
-    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+    if let Some(ref_val) = obj.get("$ref") {
+        if outer_types.is_some() {
+            return Err(CompileError::InvalidJsonSchema(
+                "sibling 'type' alongside 'anyOf'/'oneOf' with '$ref' branch is not supported"
+                    .into(),
+            ));
+        }
+        let ref_str = ref_val
+            .as_str()
+            .ok_or_else(|| CompileError::InvalidJsonSchema("'$ref' must be a string".into()))?;
         match ctx.ref_memo.get(ref_str).copied() {
             Some(RefState::InProgress(id) | RefState::Resolved(Some(id))) => {
                 return Ok(Some(IrExpr::RuleRef(id)));
@@ -169,50 +395,35 @@ fn lower_schema_obj(
         }
     }
 
-    if let Some(any_of) = obj.get("anyOf").or_else(|| obj.get("oneOf")) {
+    if let Some(any_of) = obj.get("anyOf") {
         let arr = any_of
             .as_array()
             .ok_or_else(|| CompileError::InvalidJsonSchema("anyOf must be an array".into()))?;
-        if arr.len() > ctx.lim.max_dfa_states as usize {
-            return Err(CompileError::DfaStateLimitExceeded {
-                limit: ctx.lim.max_dfa_states,
-            });
-        }
-        ctx.charge_ir(arr.len())?;
-        let mut branches = Vec::new();
-        for sub in arr {
-            if let Some(e) = lower_schema(ctx, sub)? {
-                branches.push(e);
-            }
-        }
-        if branches.is_empty() {
+        let combined = combine_type_masks(outer_types, TypeMask::parse_opt(obj)?);
+        if combined.is_some_and(TypeMask::is_empty) {
             return Ok(None);
         }
-        return Ok(Some(if branches.len() == 1 {
-            branches.pop().unwrap()
-        } else {
-            IrExpr::Alt(branches)
-        }));
+        return lower_any_of(ctx, arr, combined);
     }
 
-    if let Some(cval) = obj.get("const") {
-        return Ok(Some(lower_const_value(ctx, cval)?));
-    }
-    if let Some(eval) = obj.get("enum") {
-        let arr = eval
+    if let Some(one_of) = obj.get("oneOf") {
+        let arr = one_of
             .as_array()
-            .ok_or_else(|| CompileError::InvalidJsonSchema("enum must be an array".into()))?;
-        if arr.len() > ctx.lim.max_dfa_states as usize {
-            return Err(CompileError::DfaStateLimitExceeded {
-                limit: ctx.lim.max_dfa_states,
-            });
-        }
-        ctx.charge_ir(arr.len())?;
-        if arr.is_empty() {
+            .ok_or_else(|| CompileError::InvalidJsonSchema("oneOf must be an array".into()))?;
+        let combined = combine_type_masks(outer_types, TypeMask::parse_opt(obj)?);
+        if combined.is_some_and(TypeMask::is_empty) {
             return Ok(None);
         }
-        let mut branches = Vec::with_capacity(arr.len());
-        for item in arr {
+        return lower_one_of(ctx, arr, combined);
+    }
+
+    if obj.contains_key("const") || obj.contains_key("enum") {
+        let candidates = filter_const_enum_candidates(ctx, obj, outer_types)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut branches = Vec::with_capacity(candidates.len());
+        for item in &candidates {
             branches.push(lower_const_value(ctx, item)?);
         }
         return Ok(Some(if branches.len() == 1 {
@@ -222,10 +433,36 @@ fn lower_schema_obj(
         }));
     }
 
-    let types = extract_types(obj)?;
+    let mask = if let Some(outer) = outer_types {
+        match TypeMask::parse_opt(obj)? {
+            Some(inner) => outer.intersect(inner),
+            None => outer,
+        }
+    } else {
+        extract_types_mask(obj)?
+    };
+    lower_typed_mask(ctx, obj, mask)
+}
+
+fn combine_type_masks(a: Option<TypeMask>, b: Option<TypeMask>) -> Option<TypeMask> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.intersect(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn lower_typed_mask(
+    ctx: &mut SchemaCtx<'_>,
+    obj: &Map<String, Value>,
+    mask: TypeMask,
+) -> Result<Option<IrExpr>, CompileError> {
+    if mask.is_empty() {
+        return Ok(None);
+    }
     let mut alts = Vec::new();
-    for ty in types {
-        if let Some(e) = lower_typed(ctx, obj, &ty)? {
+    for ty in mask.to_type_names() {
+        if let Some(e) = lower_typed(ctx, obj, ty)? {
             alts.push(e);
         }
     }
@@ -239,45 +476,360 @@ fn lower_schema_obj(
     }))
 }
 
-fn extract_types(obj: &Map<String, Value>) -> Result<Vec<String>, CompileError> {
-    if let Some(t) = obj.get("type") {
-        match t {
-            Value::String(s) => return Ok(vec![s.clone()]),
-            Value::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for v in arr {
-                    let s = v.as_str().ok_or_else(|| {
-                        CompileError::InvalidJsonSchema("type array item must be string".into())
-                    })?;
-                    out.push(s.to_string());
-                }
-                return Ok(out);
+/// Keyword-based type inference for plain schemas and `anyOf` (NEVER used inside `oneOf`).
+fn extract_types_mask(obj: &Map<String, Value>) -> Result<TypeMask, CompileError> {
+    if let Some(mask) = TypeMask::parse_opt(obj)? {
+        return Ok(mask);
+    }
+    if has_object_keywords(obj) {
+        return Ok(TypeMask::OBJECT);
+    }
+    if has_array_keywords(obj) {
+        return Ok(TypeMask::ARRAY);
+    }
+    if has_string_keywords(obj) {
+        return Ok(TypeMask::STRING);
+    }
+    if has_numeric_keywords(obj) {
+        return Ok(TypeMask::NUMBER);
+    }
+    Ok(TypeMask::ALL)
+}
+
+pub(crate) fn json_value_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => {
+            match (
+                DecimalBound::from_json_number(na),
+                DecimalBound::from_json_number(nb),
+            ) {
+                (Ok(da), Ok(db)) => da == db,
+                _ => false,
             }
-            _ => {
+        }
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len() && aa.iter().zip(ab).all(|(x, y)| json_value_equal(x, y))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_value_equal(va, vb)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Filter `const`/`enum` literals against all sibling validation keywords on `obj` and any
+/// outer sibling `type` mask. Validates keyword syntax eagerly so malformed siblings fail closed.
+pub(crate) fn filter_const_enum_candidates(
+    ctx: &mut SchemaCtx<'_>,
+    obj: &Map<String, Value>,
+    outer_types: Option<TypeMask>,
+) -> Result<Vec<Value>, CompileError> {
+    let inner_types = TypeMask::parse_opt(obj)?;
+    let eff_types = combine_type_masks(outer_types, inner_types);
+    let nc = NumericConstraints::parse_from_obj(obj)?;
+    let min_l = read_opt_u32(obj, "minLength")?;
+    let max_l = read_opt_u32(obj, "maxLength")?;
+    let pat_str = read_opt_pattern(obj)?;
+    let pat_dfa = match pat_str {
+        Some(p) => Some(ByteDfa::compile_json_pattern(p, ctx.lim)?),
+        None => None,
+    };
+    let min_items = read_opt_u32(obj, "minItems")?;
+    let max_items = read_opt_u32(obj, "maxItems")?;
+    if let Some(pi) = obj.get("prefixItems") {
+        if !pi.is_array() {
+            return Err(CompileError::InvalidJsonSchema(
+                "prefixItems must be array".into(),
+            ));
+        }
+    }
+    if let Some(req) = obj.get("required") {
+        let arr = req
+            .as_array()
+            .ok_or_else(|| CompileError::InvalidJsonSchema("required must be array".into()))?;
+        for r in arr {
+            if !r.is_string() {
                 return Err(CompileError::InvalidJsonSchema(
-                    "invalid 'type' keyword".into(),
-                ))
+                    "required entry must be string".into(),
+                ));
             }
         }
     }
-    if obj.contains_key("properties")
-        || obj.contains_key("required")
-        || obj.contains_key("additionalProperties")
-    {
-        return Ok(vec!["object".into()]);
+    if let Some(pm) = obj.get("properties") {
+        if !pm.is_object() {
+            return Err(CompileError::InvalidJsonSchema(
+                "properties must be object".into(),
+            ));
+        }
     }
-    if obj.contains_key("items")
-        || obj.contains_key("prefixItems")
-        || obj.contains_key("minItems")
-        || obj.contains_key("maxItems")
-    {
-        return Ok(vec!["array".into()]);
+
+    let raw_candidates: Vec<Value> = match (obj.get("const"), obj.get("enum")) {
+        (Some(cv), Some(ev)) => {
+            let arr = ev
+                .as_array()
+                .ok_or_else(|| CompileError::InvalidJsonSchema("enum must be an array".into()))?;
+            if arr.len() > ctx.lim.max_dfa_states as usize {
+                return Err(CompileError::DfaStateLimitExceeded {
+                    limit: ctx.lim.max_dfa_states,
+                });
+            }
+            ctx.charge_ir(arr.len().max(1))?;
+            if arr.iter().any(|e| json_value_equal(cv, e)) {
+                vec![cv.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        (Some(cv), None) => vec![cv.clone()],
+        (None, Some(ev)) => {
+            let arr = ev
+                .as_array()
+                .ok_or_else(|| CompileError::InvalidJsonSchema("enum must be an array".into()))?;
+            if arr.len() > ctx.lim.max_dfa_states as usize {
+                return Err(CompileError::DfaStateLimitExceeded {
+                    limit: ctx.lim.max_dfa_states,
+                });
+            }
+            ctx.charge_ir(arr.len())?;
+            arr.clone()
+        }
+        (None, None) => Vec::new(),
+    };
+
+    let mut out: Vec<Value> = Vec::new();
+    for cand in raw_candidates {
+        if !literal_matches_siblings(
+            ctx.root_doc,
+            obj,
+            &cand,
+            eff_types,
+            &nc,
+            min_l,
+            max_l,
+            pat_dfa.as_ref(),
+            min_items,
+            max_items,
+            ctx.lim,
+            0,
+        )? {
+            continue;
+        }
+        if !out.iter().any(|x| json_value_equal(x, &cand)) {
+            out.push(cand);
+        }
     }
-    if obj.contains_key("pattern") || obj.contains_key("minLength") || obj.contains_key("maxLength")
-    {
-        return Ok(vec!["string".into()]);
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn literal_matches_siblings(
+    root: &Value,
+    obj: &Map<String, Value>,
+    val: &Value,
+    eff_types: Option<TypeMask>,
+    nc: &NumericConstraints,
+    min_l: Option<u32>,
+    max_l: Option<u32>,
+    pat_dfa: Option<&ByteDfa>,
+    min_items: Option<u32>,
+    max_items: Option<u32>,
+    lim: CompileLimits,
+    depth: usize,
+) -> Result<bool, CompileError> {
+    if let Some(mask) = eff_types {
+        if !mask.matches_value(val)? {
+            return Ok(false);
+        }
     }
-    Ok(vec!["any".into()])
+    match val {
+        Value::Number(n) => {
+            if nc.has_any() {
+                let db = DecimalBound::from_json_number(n)?;
+                if !nc.matches_number(&db) {
+                    return Ok(false);
+                }
+            }
+        }
+        Value::String(s) => {
+            let len = s.chars().count();
+            if let Some(mn) = min_l {
+                if len < mn as usize {
+                    return Ok(false);
+                }
+            }
+            if let Some(mx) = max_l {
+                if len > mx as usize {
+                    return Ok(false);
+                }
+            }
+            if let Some(dfa) = pat_dfa {
+                let matched = dfa
+                    .advance_bytes(dfa.start_state(), s.as_bytes())
+                    .is_some_and(|st| dfa.is_accepting(st));
+                if !matched {
+                    return Ok(false);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(mn) = min_items {
+                if arr.len() < mn as usize {
+                    return Ok(false);
+                }
+            }
+            if let Some(mx) = max_items {
+                if arr.len() > mx as usize {
+                    return Ok(false);
+                }
+            }
+            let pref_len = if let Some(pi) = obj.get("prefixItems").and_then(Value::as_array) {
+                for (item, sub) in arr.iter().zip(pi.iter()) {
+                    if !validate_literal_against_schema(root, sub, item, lim, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                pi.len()
+            } else {
+                0
+            };
+            if let Some(items_sub) = obj.get("items") {
+                for item in arr.iter().skip(pref_len) {
+                    if !validate_literal_against_schema(root, items_sub, item, lim, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                for r in req {
+                    if let Some(k) = r.as_str() {
+                        if !map.contains_key(k) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(Value::as_object);
+            for (k, v) in map {
+                if let Some(sub) = props.and_then(|p| p.get(k)) {
+                    if !validate_literal_against_schema(root, sub, v, lim, depth + 1)? {
+                        return Ok(false);
+                    }
+                } else if let Some(add_sub) = obj.get("additionalProperties") {
+                    if !validate_literal_against_schema(root, add_sub, v, lim, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+    Ok(true)
+}
+
+fn validate_literal_against_schema(
+    root: &Value,
+    schema: &Value,
+    val: &Value,
+    lim: CompileLimits,
+    depth: usize,
+) -> Result<bool, CompileError> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Err(CompileError::StackDepthLimitExceeded {
+            limit: lim.max_stack_depth,
+        });
+    }
+    match schema {
+        Value::Bool(b) => Ok(*b),
+        Value::Object(obj) => {
+            validate_object_keywords(obj)?;
+            if let Some(ref_val) = obj.get("$ref") {
+                let ref_str = ref_val.as_str().ok_or_else(|| {
+                    CompileError::InvalidJsonSchema("'$ref' must be a string".into())
+                })?;
+                let target = resolve_json_pointer(root, ref_str)?;
+                return validate_literal_against_schema(root, target, val, lim, depth + 1);
+            }
+            let eff_types = TypeMask::parse_opt(obj)?;
+            if let Some(mask) = eff_types {
+                if !mask.matches_value(val)? {
+                    return Ok(false);
+                }
+            }
+            if let Some(cv) = obj.get("const") {
+                if !json_value_equal(val, cv) {
+                    return Ok(false);
+                }
+            }
+            if let Some(ev) = obj.get("enum") {
+                let arr = ev.as_array().ok_or_else(|| {
+                    CompileError::InvalidJsonSchema("enum must be an array".into())
+                })?;
+                if !arr.iter().any(|c| json_value_equal(val, c)) {
+                    return Ok(false);
+                }
+            }
+            if let Some(ao) = obj.get("anyOf") {
+                let arr = ao.as_array().ok_or_else(|| {
+                    CompileError::InvalidJsonSchema("anyOf must be an array".into())
+                })?;
+                let mut any = false;
+                for sub in arr {
+                    if validate_literal_against_schema(root, sub, val, lim, depth + 1)? {
+                        any = true;
+                        break;
+                    }
+                }
+                if !any {
+                    return Ok(false);
+                }
+            }
+            if let Some(oo) = obj.get("oneOf") {
+                let arr = oo.as_array().ok_or_else(|| {
+                    CompileError::InvalidJsonSchema("oneOf must be an array".into())
+                })?;
+                let mut hits = 0usize;
+                for sub in arr {
+                    if validate_literal_against_schema(root, sub, val, lim, depth + 1)? {
+                        hits += 1;
+                    }
+                }
+                if hits != 1 {
+                    return Ok(false);
+                }
+            }
+            let nc = NumericConstraints::parse_from_obj(obj)?;
+            let min_l = read_opt_u32(obj, "minLength")?;
+            let max_l = read_opt_u32(obj, "maxLength")?;
+            let pat_dfa = match read_opt_pattern(obj)? {
+                Some(p) => Some(ByteDfa::compile_json_pattern(p, lim)?),
+                None => None,
+            };
+            let min_items = read_opt_u32(obj, "minItems")?;
+            let max_items = read_opt_u32(obj, "maxItems")?;
+            literal_matches_siblings(
+                root,
+                obj,
+                val,
+                eff_types,
+                &nc,
+                min_l,
+                max_l,
+                pat_dfa.as_ref(),
+                min_items,
+                max_items,
+                lim,
+                depth,
+            )
+        }
+        _ => Err(CompileError::InvalidJsonSchema(
+            "schema must be boolean or JSON object".into(),
+        )),
+    }
 }
 
 fn lower_typed(
@@ -289,15 +841,32 @@ fn lower_typed(
         "any" => Ok(Some(ctx.json_any()?)),
         "null" => Ok(Some(ctx.json_null())),
         "boolean" => Ok(Some(ctx.json_bool())),
-        "integer" => Ok(Some(ctx.json_int())),
-        "number" => Ok(Some(ctx.json_num())),
+        "integer" => {
+            let nc = NumericConstraints::parse_from_obj(obj)?;
+            if !nc.has_any() {
+                return Ok(Some(ctx.json_int()));
+            }
+            let dfa = compile_constrained_json_number(true, &nc, false, ctx.lim)?;
+            if dfa.start_state() == DEAD_STATE {
+                return Ok(None);
+            }
+            ctx.charge_dfa(dfa.num_states())?;
+            Ok(Some(IrExpr::Dfa(dfa)))
+        }
+        "number" => {
+            let nc = NumericConstraints::parse_from_obj(obj)?;
+            if !nc.has_any() {
+                return Ok(Some(ctx.json_num()));
+            }
+            let dfa = compile_constrained_json_number(false, &nc, false, ctx.lim)?;
+            if dfa.start_state() == DEAD_STATE {
+                return Ok(None);
+            }
+            ctx.charge_dfa(dfa.num_states())?;
+            Ok(Some(IrExpr::Dfa(dfa)))
+        }
         "string" => {
-            let pat = match obj.get("pattern") {
-                Some(v) => Some(v.as_str().ok_or_else(|| {
-                    CompileError::InvalidJsonSchema("pattern must be string".into())
-                })?),
-                None => None,
-            };
+            let pat = read_opt_pattern(obj)?;
             let min_l = read_opt_u32(obj, "minLength")?;
             let max_l = read_opt_u32(obj, "maxLength")?;
             if let (Some(mn), Some(mx)) = (min_l, max_l) {
@@ -323,7 +892,7 @@ fn lower_typed(
     }
 }
 
-fn lower_object_type(
+pub(crate) fn lower_object_type(
     ctx: &mut SchemaCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Result<Option<IrExpr>, CompileError> {
@@ -402,7 +971,7 @@ fn lower_object_type(
     Ok(Some(build_object_expr(ctx, props, additional)?))
 }
 
-fn lower_array_type(
+pub(crate) fn lower_array_type(
     ctx: &mut SchemaCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Result<Option<IrExpr>, CompileError> {
@@ -445,7 +1014,10 @@ fn lower_array_type(
     )?))
 }
 
-fn lower_const_value(ctx: &mut SchemaCtx<'_>, v: &Value) -> Result<IrExpr, CompileError> {
+pub(crate) fn lower_const_value(
+    ctx: &mut SchemaCtx<'_>,
+    v: &Value,
+) -> Result<IrExpr, CompileError> {
     if ctx.depth >= MAX_SCHEMA_DEPTH || ctx.depth >= ctx.lim.max_stack_depth as usize {
         return Err(CompileError::StackDepthLimitExceeded {
             limit: ctx.lim.max_stack_depth,
@@ -494,7 +1066,19 @@ fn lower_const_value(ctx: &mut SchemaCtx<'_>, v: &Value) -> Result<IrExpr, Compi
     })
 }
 
-fn read_opt_u32(obj: &Map<String, Value>, key: &str) -> Result<Option<u32>, CompileError> {
+pub(crate) fn read_opt_pattern(obj: &Map<String, Value>) -> Result<Option<&str>, CompileError> {
+    match obj.get("pattern") {
+        Some(v) => Ok(Some(v.as_str().ok_or_else(|| {
+            CompileError::InvalidJsonSchema("pattern must be string".into())
+        })?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn read_opt_u32(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<u32>, CompileError> {
     let Some(v) = obj.get(key) else {
         return Ok(None);
     };

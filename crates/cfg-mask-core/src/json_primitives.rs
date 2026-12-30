@@ -3,6 +3,8 @@
 use crate::dfa::{ByteDfa, DEAD_STATE};
 use crate::errors::CompileError;
 use crate::ir::{IrExpr, IrRule};
+use crate::json_dfa::compile_codepoint_length_dfa;
+use crate::json_numeric::{compile_canonical_integer_dfa, compile_canonical_number_dfa};
 use crate::CompileLimits;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,6 +36,9 @@ pub(crate) struct SchemaCtx<'a> {
     num_rule: Option<usize>,
     str_rule: Option<usize>,
     str_dfa_cache: Option<ByteDfa>,
+    decoded_str_dfa_cache: Option<ByteDfa>,
+    canon_int_dfa_cache: Option<ByteDfa>,
+    canon_num_dfa_cache: Option<ByteDfa>,
     any_rule: Option<usize>,
 }
 
@@ -54,6 +59,9 @@ impl<'a> SchemaCtx<'a> {
             num_rule: None,
             str_rule: None,
             str_dfa_cache: None,
+            decoded_str_dfa_cache: None,
+            canon_int_dfa_cache: None,
+            canon_num_dfa_cache: None,
             any_rule: None,
         }
     }
@@ -228,6 +236,33 @@ impl<'a> SchemaCtx<'a> {
         }
         let d = ByteDfa::compile_anchored(RFC8259_STRING_REGEX, self.lim)?;
         self.str_dfa_cache = Some(d.clone());
+        Ok(d)
+    }
+
+    pub fn decoded_any_str_dfa(&mut self) -> Result<ByteDfa, CompileError> {
+        if let Some(d) = &self.decoded_str_dfa_cache {
+            return Ok(d.clone());
+        }
+        let d = compile_codepoint_length_dfa(0, None, self.lim)?;
+        self.decoded_str_dfa_cache = Some(d.clone());
+        Ok(d)
+    }
+
+    pub fn canonical_int_dfa(&mut self) -> Result<ByteDfa, CompileError> {
+        if let Some(d) = &self.canon_int_dfa_cache {
+            return Ok(d.clone());
+        }
+        let d = compile_canonical_integer_dfa(self.lim)?;
+        self.canon_int_dfa_cache = Some(d.clone());
+        Ok(d)
+    }
+
+    pub fn canonical_num_dfa(&mut self) -> Result<ByteDfa, CompileError> {
+        if let Some(d) = &self.canon_num_dfa_cache {
+            return Ok(d.clone());
+        }
+        let d = compile_canonical_number_dfa(self.lim)?;
+        self.canon_num_dfa_cache = Some(d.clone());
         Ok(d)
     }
 

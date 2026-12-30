@@ -102,5 +102,98 @@
       { "description": "nested three nodes", "data": "{\"val\": 1, \"next\": {\"val\": 2, \"next\": {\"val\": 3, \"next\": null}}}", "valid": true },
       { "description": "unterminated missing next", "data": "{\"val\": 1, \"next\": {\"val\": 2}}", "valid": false }
     ]
+  },
+  {
+    "description": "Draft 2020-12 numeric bounds (minimum, maximum, exclusiveMinimum, exclusiveMaximum)",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "temp": { "type": "number", "exclusiveMinimum": -273.15, "maximum": 100.5 }
+      },
+      "required": ["port", "temp"],
+      "additionalProperties": false
+    },
+    "tests": [
+      { "description": "in-range boundaries", "data": "{\"port\": 1, \"temp\": 100.5}", "valid": true },
+      { "description": "upper port and negative decimal", "data": "{\"port\": 65535, \"temp\": -273.14}", "valid": true },
+      { "description": "port below minimum rejected", "data": "{\"port\": 0, \"temp\": 0}", "valid": false },
+      { "description": "port above maximum rejected", "data": "{\"port\": 65536, \"temp\": 0}", "valid": false },
+      { "description": "exclusiveMinimum exact boundary rejected", "data": "{\"port\": 80, \"temp\": -273.15}", "valid": false },
+      { "description": "temp above maximum rejected", "data": "{\"port\": 80, \"temp\": 100.51}", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 integer and decimal multipleOf",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "step_int": { "type": "integer", "minimum": -15, "maximum": 25, "multipleOf": 5 },
+        "quarter": { "type": "number", "minimum": -1, "maximum": 2, "multipleOf": 0.25 }
+      },
+      "required": ["step_int", "quarter"],
+      "additionalProperties": false
+    },
+    "tests": [
+      { "description": "zero and positive multiples", "data": "{\"step_int\": 0, \"quarter\": 1.75}", "valid": true },
+      { "description": "negative multiples", "data": "{\"step_int\": -15, \"quarter\": -0.75}", "valid": true },
+      { "description": "integer non-multiple rejected", "data": "{\"step_int\": 7, \"quarter\": 0.5}", "valid": false },
+      { "description": "decimal non-multiple rejected", "data": "{\"step_int\": 10, \"quarter\": 0.3}", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 pattern combined with minLength and maxLength over multi-byte UTF-8",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z🦀漢]+$", "minLength": 2, "maxLength": 4 },
+        "empty": { "type": "string", "minLength": 0, "maxLength": 0 }
+      },
+      "required": ["code", "empty"],
+      "additionalProperties": false
+    },
+    "tests": [
+      { "description": "multi-byte scalar count within bounds", "data": "{\"code\": \"a🦀漢\", \"empty\": \"\"}", "valid": true },
+      { "description": "four multi-byte scalars accepted", "data": "{\"code\": \"🦀🦀漢a\", \"empty\": \"\"}", "valid": true },
+      { "description": "single multi-byte scalar below minLength rejected", "data": "{\"code\": \"🦀\", \"empty\": \"\"}", "valid": false },
+      { "description": "five scalars above maxLength rejected", "data": "{\"code\": \"ab🦀漢c\", \"empty\": \"\"}", "valid": false },
+      { "description": "non-empty string rejected for maxLength 0", "data": "{\"code\": \"ab\", \"empty\": \"x\"}", "valid": false }
+    ]
+  },
+  {
+    "description": "Draft 2020-12 value-canonical oneOf tagged union and scalar disambiguation",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "label": { "oneOf": [{ "const": "a" }, { "type": "string", "maxLength": 1 }] },
+        "frac": { "oneOf": [{ "type": "integer" }, { "type": "number", "multipleOf": 0.5 }] },
+        "event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": { "kind": { "const": "up" }, "ms": { "type": "integer", "minimum": 0 } },
+              "required": ["kind", "ms"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": { "kind": { "const": "down" }, "reason": { "type": "string", "minLength": 1 } },
+              "required": ["kind", "reason"],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": ["label", "frac", "event"],
+      "additionalProperties": false
+    },
+    "tests": [
+      { "description": "exclusive label, non-integer half, and first tagged branch", "data": "{\"label\": \"b\", \"frac\": 5.5, \"event\": {\"kind\": \"up\", \"ms\": 12}}", "valid": true },
+      { "description": "empty label, negative half, and second tagged branch", "data": "{\"label\": \"\", \"frac\": -0.5, \"event\": {\"kind\": \"down\", \"reason\": \"io\"}}", "valid": true },
+      { "description": "plain overlapping const a rejected", "data": "{\"label\": \"a\", \"frac\": 5.5, \"event\": {\"kind\": \"up\", \"ms\": 1}}", "valid": false },
+      { "description": "unicode-escaped overlapping const a rejected", "data": "{\"label\": \"\\u0061\", \"frac\": 5.5, \"event\": {\"kind\": \"up\", \"ms\": 1}}", "valid": false },
+      { "description": "integer 5.0 matching both integer and multipleOf 0.5 rejected", "data": "{\"label\": \"b\", \"frac\": 5.0, \"event\": {\"kind\": \"up\", \"ms\": 1}}", "valid": false },
+      { "description": "exponent integer 1e2 rejected", "data": "{\"label\": \"b\", \"frac\": 1e2, \"event\": {\"kind\": \"up\", \"ms\": 1}}", "valid": false }
+    ]
   }
 ]
